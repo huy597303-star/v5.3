@@ -482,7 +482,7 @@ def _detect_img_ext(data: bytes) -> Optional[str]:
 async def fetch_qr_candidates(user_id: int, amount: int) -> list:
     """Tải lần lượt các nguồn ảnh QR chuẩn PNG/JPEG để gửi sang Telegram."""
     memo = f"NAP{user_id}"
-    vpb_bin = "970432"
+    tpb_bin = "970432"
     amt_param = f"&amount={amount}" if amount > 0 else ""
 
     emv_payload = build_vietqr_payload(vpb_bin, BANK_ACCOUNT_NO, amount, memo)
