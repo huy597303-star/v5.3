@@ -1,0 +1,1356 @@
+import asyncio
+import html
+import io
+import logging
+import os
+from typing import Optional
+import re
+import sqlite3
+from contextlib import contextmanager
+from urllib.parse import quote
+import aiohttp
+from aiohttp import web
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest, NetworkError, TimedOut
+from telegram.request import HTTPXRequest
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+)
+
+# ----------------- LOGGING ----------------- #
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+# ----------------- CẤU HÌNH HỆ THỐNG ----------------- #
+# Khuyến nghị đặt biến môi trường khi deploy thực tế để bảo mật token
+TOKEN = os.getenv("BOT_TOKEN", "9124643930:AAGwIcWlz6DYBQXotvKC6RuiXncQH5vrjl0")
+ADMIN_IDS = [8913526767]
+SEPAY_API_TOKEN = os.getenv(
+    "SEPAY_API_TOKEN",
+    "9OAOWJ7EPNEIWSUMZ93V0OACREYI8U3JTFWS1LG7WVSK4DSCUCFZIX6XHFQNBE18",
+)
+REQUIRE_SEPAY_AUTH = True  # Bật kiểm tra Authorization header từ SePay
+
+DB_PATH = "bot_store.db"
+DEFAULT_PRICE = 7000
+
+# Thông tin ngân hàng & VietQR
+BANK_CODE = "TPB"  # Mã ngân hàng VietQR (VPBank)
+BANK_DISPLAY_NAME = "TPBANK"
+BANK_ACCOUNT_NO = "83862042009"
+BANK_ACCOUNT_NAME = "PHAM VAN TUNG"
+
+# Thông tin hỗ trợ (đồng bộ toàn hệ thống)
+SUPPORT_ADMIN = "@tqclone"
+SUPPORT_ZALO = "0376610252"
+SUPPORT_GROUP = "https://zalo.me/g/m0bewog9wyz4uynvlbsn"
+
+WARRANTY_POLICY = """CHÍNH SÁCH BẢO HÀNH (10 GIỜ)
+• Thời gian bảo hành: 10 giờ kể từ lúc mua hàng thành công.
+• Phạm vi: Đổi mới hoặc hoàn tiền nếu tài khoản/mã bị lỗi đăng nhập, sai thông tin hoặc không sử dụng được ngay khi nhận.
+• Không bảo hành: Khách đã đổi mật khẩu/thông tin, sử dụng sai nền tảng, vi phạm quy định dịch vụ hoặc quá thời hạn 10 giờ.
+• Liên hệ bảo hành: Gửi mã đơn hàng kèm ảnh chụp lỗi cho Admin @tqclone (hoặc Zalo 0376610252)."""
+
+# Bảng giá mặc định (tự động đồng bộ vào database khi khởi chạy)
+DEFAULT_PRICES = {
+    "voucher 10 bumx": 7000,
+}
+
+# ----------------- DATABASE ----------------- #
+@contextmanager
+def get_db():
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db():
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                full_name TEXT DEFAULT '',
+                balance INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product_name TEXT NOT NULL,
+                account_info TEXT NOT NULL,
+                status TEXT DEFAULT 'AVAILABLE',
+                buyer_id INTEGER,
+                sold_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS product_prices (
+                product_key TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                price INTEGER NOT NULL
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                product_name TEXT NOT NULL,
+                account_info TEXT NOT NULL,
+                price INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL,
+                tx_type TEXT NOT NULL,
+                tx_ref TEXT UNIQUE,
+                note TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        # Nâng cấp schema cũ nếu người dùng đã có sẵn bot_store.db từ bản trước
+        user_cols = {r["name"] for r in cursor.execute("PRAGMA table_info(users)")}
+        if "full_name" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN full_name TEXT DEFAULT ''")
+        if "created_at" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN created_at TIMESTAMP")
+
+        acc_cols = {r["name"] for r in cursor.execute("PRAGMA table_info(accounts)")}
+        if "buyer_id" not in acc_cols:
+            cursor.execute("ALTER TABLE accounts ADD COLUMN buyer_id INTEGER")
+        if "sold_at" not in acc_cols:
+            cursor.execute("ALTER TABLE accounts ADD COLUMN sold_at TIMESTAMP")
+
+        # Nạp bảng giá mặc định nếu chưa có
+        for key, price in DEFAULT_PRICES.items():
+            cursor.execute(
+                """
+                INSERT OR IGNORE INTO product_prices (product_key, display_name, price)
+                VALUES (?, ?, ?)
+                """,
+                (key.strip().lower(), key.strip().upper(), int(price)),
+            )
+
+
+init_db()
+
+
+def ensure_user(user_id: int, full_name: str = "") -> int:
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,))
+        row = cursor.fetchone()
+        if not row:
+            cursor.execute(
+                "INSERT INTO users (user_id, full_name, balance) VALUES (?, ?, 0)",
+                (user_id, full_name),
+            )
+            return 0
+        if full_name:
+            cursor.execute(
+                "UPDATE users SET full_name = ? WHERE user_id = ?",
+                (full_name, user_id),
+            )
+        return int(row["balance"])
+
+
+def get_user_balance(user_id: int) -> int:
+    return ensure_user(user_id)
+
+
+def update_user_balance(
+    user_id: int,
+    amount: int,
+    tx_type: str = "MANUAL",
+    tx_ref: Optional[str] = None,
+    note: str = "",
+) -> bool:
+    """
+    Cộng/trừ tiền an toàn, có chống trùng lặp theo tx_ref (idempotent).
+    Trả về True nếu ghi nhận thành công, False nếu tx_ref đã tồn tại.
+    """
+    with get_db() as conn:
+        cursor = conn.cursor()
+        if tx_ref:
+            try:
+                cursor.execute(
+                    """
+                    INSERT INTO transactions (user_id, amount, tx_type, tx_ref, note)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (user_id, amount, tx_type, tx_ref, note),
+                )
+            except sqlite3.IntegrityError:
+                return False
+        else:
+            cursor.execute(
+                """
+                INSERT INTO transactions (user_id, amount, tx_type, note)
+                VALUES (?, ?, ?, ?)
+                """,
+                (user_id, amount, tx_type, note),
+            )
+
+        cursor.execute(
+            """
+            INSERT INTO users (user_id, balance) VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET balance = balance + ?
+            """,
+            (user_id, amount, amount),
+        )
+        return True
+
+
+def get_product_price(product_name: str) -> int:
+    key = product_name.strip().lower()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        # Khớp chính xác trước
+        row = cursor.execute(
+            "SELECT price FROM product_prices WHERE product_key = ?", (key,)
+        ).fetchone()
+        if row:
+            return int(row["price"])
+        # Khớp từ khóa con
+        rows = cursor.execute(
+            "SELECT product_key, price FROM product_prices"
+        ).fetchall()
+        for r in rows:
+            if r["product_key"] in key:
+                return int(r["price"])
+    return DEFAULT_PRICE
+
+
+def get_grouped_stock():
+    """Trả về danh sách sản phẩm còn hàng, gom nhóm không phân biệt hoa thường."""
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT MIN(id) AS rep_id,
+                   MIN(product_name) AS product_name,
+                   COUNT(*) AS qty
+            FROM accounts
+            WHERE status = 'AVAILABLE'
+            GROUP BY LOWER(TRIM(product_name))
+            ORDER BY LOWER(TRIM(product_name)) ASC
+            """
+        ).fetchall()
+    result = []
+    for r in rows:
+        name = r["product_name"]
+        result.append(
+            {
+                "rep_id": r["rep_id"],
+                "name": name,
+                "qty": r["qty"],
+                "price": get_product_price(name),
+            }
+        )
+    return result
+
+
+def get_user_stats(user_id: int) -> dict:
+    with get_db() as conn:
+        bal_row = conn.execute(
+            "SELECT balance FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        balance = int(bal_row["balance"]) if bal_row else 0
+        order_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM orders WHERE user_id = ?", (user_id,)
+        ).fetchone()["c"]
+        total_deposit = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS s FROM transactions WHERE user_id = ? AND amount > 0",
+            (user_id,),
+        ).fetchone()["s"]
+    return {
+        "balance": balance,
+        "orders": int(order_count),
+        "total_deposit": int(total_deposit),
+    }
+
+
+def fmt_vnd(amount: int) -> str:
+    return f"{int(amount):,}đ".replace(",", ".")
+
+
+# ----------------- GIAO DIỆN & TIỆN ÍCH HIỂN THỊ ----------------- #
+def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("🛒 Mua hàng", callback_data="buy_menu"),
+            InlineKeyboardButton("📦 Kho hàng", callback_data="stock"),
+        ],
+        [
+            InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
+            InlineKeyboardButton("👤 Tài khoản", callback_data="me"),
+        ],
+        [
+            InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
+            InlineKeyboardButton("💬 Hỗ trợ", callback_data="support"),
+        ],
+    ]
+    if user_id in ADMIN_IDS:
+        rows.append([InlineKeyboardButton("🛠 Bảng quản trị", callback_data="admin_panel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def home_text(user_name: str, user_id: int) -> str:
+    stats = get_user_stats(user_id)
+    safe_name = html.escape(user_name or "Quý khách")
+    return (
+        f"🛍 <b>CỬA HÀNG TỰ ĐỘNG V4.1</b>\n"
+        f"Xin chào, <b>{safe_name}</b>!\n\n"
+        f"<blockquote>"
+        f"🆔 ID tài khoản: <code>{user_id}</code>\n"
+        f"💰 Số dư hiện tại: <b>{fmt_vnd(stats['balance'])}</b>\n"
+        f"🧾 Đơn hàng đã mua: <b>{stats['orders']}</b>"
+        f"</blockquote>\n\n"
+        f"⚡ <i>Giao dịch tự động 24/7 — Nhận tài khoản ngay lập tức.</i>\n"
+        f"Vui lòng chọn chức năng bên dưới:"
+    )
+
+
+async def safe_edit_or_send(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+):
+    """Sửa tin nhắn văn bản an toàn; nếu là tin nhắn ảnh thì xoá và gửi tin nhắn mới."""
+    query = update.callback_query
+    if not query:
+        await update.effective_message.reply_text(
+            text, parse_mode="HTML", reply_markup=reply_markup
+        )
+        return
+
+    if query.message and query.message.text:
+        try:
+            await query.edit_message_text(
+                text=text,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+            return
+        except BadRequest as e:
+            if "Message is not modified" in str(e):
+                return
+
+    await context.bot.send_message(
+        chat_id=query.from_user.id,
+        text=text,
+        parse_mode="HTML",
+        reply_markup=reply_markup,
+        disable_web_page_preview=True,
+    )
+    if query.message:
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+
+
+def build_recharge_view(user_id: int, amount: int = 0):
+    memo = f"NAP{user_id}"
+    qr_url = (
+        f"https://img.vietqr.io/image/{BANK_CODE}-{BANK_ACCOUNT_NO}-compact2.png"
+        f"?addInfo={quote(memo)}&accountName={quote(BANK_ACCOUNT_NAME)}"
+    )
+    if amount > 0:
+        qr_url += f"&amount={amount}"
+
+    amount_line = (
+        f"💵 <b>Số tiền:</b> <code>{fmt_vnd(amount)}</code>\n"
+        if amount > 0
+        else "💵 <b>Số tiền:</b> <i>Tuỳ ý (chọn mức bên dưới để gắn sẵn vào QR)</i>\n"
+    )
+    caption = (
+        f"💰 <b>THÔNG TIN CHUYỂN KHOẢN</b>\n\n"
+        f"<blockquote>"
+        f"🏦 <b>Ngân hàng:</b> {BANK_DISPLAY_NAME}\n"
+        f"💳 <b>Số tài khoản:</b> <code>{BANK_ACCOUNT_NO}</code>\n"
+        f"👤 <b>Chủ tài khoản:</b> {html.escape(BANK_ACCOUNT_NAME)}\n"
+        f"{amount_line}"
+        f"📝 <b>Nội dung (bắt buộc):</b> <code>{memo}</code>"
+        f"</blockquote>\n\n"
+        f"⚡ <i>Quét mã VietQR phía trên hoặc chạm vào số TK / nội dung để sao chép.\n"
+        f"Hệ thống cộng tiền tự động 24/7 sau 5–30 giây.</i>"
+    )
+    keyboard = [
+        [
+            InlineKeyboardButton("5k", callback_data="qr_amt|5000"),
+            InlineKeyboardButton("10k", callback_data="qr_amt|10000"),
+            InlineKeyboardButton("20k", callback_data="qr_amt|20000"),
+            InlineKeyboardButton("50k", callback_data="qr_amt|50000"),
+        ],
+        [
+            InlineKeyboardButton("100k", callback_data="qr_amt|100000"),
+            InlineKeyboardButton("200k", callback_data="qr_amt|200000"),
+            InlineKeyboardButton("500k", callback_data="qr_amt|500000"),
+        ],
+        [
+            InlineKeyboardButton("🔄 Kiểm tra số dư", callback_data="check_balance"),
+            InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
+        ],
+    ]
+    return qr_url, caption, InlineKeyboardMarkup(keyboard)
+
+
+def _tlv(tag: str, value: str) -> str:
+    return f"{tag}{len(value):02d}{value}"
+
+
+def _crc16_ccitt(data: str) -> str:
+    crc = 0xFFFF
+    for ch in data.encode("utf-8"):
+        crc ^= ch << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return f"{crc:04X}"
+
+
+def build_vietqr_payload(bank_bin: str, account_no: str, amount: int, memo: str) -> str:
+    """Tạo chuỗi VietQR chuẩn EMVCo / NAPAS 247 (quét được trên mọi app ngân hàng VN)."""
+    # 00: GUID NAPAS, 01: BIN + STK, 02: QRIBFTTA (chuyển khoản nhanh 24/7 tới số TK)
+    beneficiary = _tlv("00", bank_bin) + _tlv("01", account_no)
+    merchant_acc = _tlv("00", "A000000727") + _tlv("01", beneficiary) + _tlv("02", "QRIBFTTA")
+    clean_memo = re.sub(r"[^A-Za-z0-9 ]", "", memo)[:25]
+
+    payload = (
+        _tlv("00", "01")  # Payload Format Indicator
+        + _tlv("01", "12" if amount > 0 else "11")  # Dynamic if amount > 0
+        + _tlv("38", merchant_acc)
+        + _tlv("53", "704")  # VND
+    )
+    if amount > 0:
+        payload += _tlv("54", str(int(amount)))
+    payload += _tlv("58", "VN")
+    if clean_memo:
+        payload += _tlv("62", _tlv("08", clean_memo))
+    payload += "6304"
+    return payload + _crc16_ccitt(payload)
+
+
+def _detect_img_ext(data: bytes) -> Optional[str]:
+    """Chỉ chấp nhận ảnh PNG hoặc JPEG chuẩn (loại bỏ SVG/WebP/HTML gây lỗi Image_process_failed)."""
+    if len(data) < 500:
+        return None
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    return None
+
+
+async def fetch_qr_candidates(user_id: int, amount: int) -> list:
+    """Tải lần lượt các nguồn ảnh QR chuẩn PNG/JPEG để gửi sang Telegram."""
+    memo = f"NAP{user_id}"
+    vpb_bin = "970432"
+    amt_param = f"&amount={amount}" if amount > 0 else ""
+
+    emv_payload = build_vietqr_payload(vpb_bin, BANK_ACCOUNT_NO, amount, memo)
+    urls = [
+        ("vietqr_vpb", f"https://img.vietqr.io/image/{BANK_CODE}-{BANK_ACCOUNT_NO}-compact2.png?addInfo={quote(memo)}&accountName={quote(BANK_ACCOUNT_NAME)}{amt_param}"),
+        ("vietqr_bin", f"https://img.vietqr.io/image/{vpb_bin}-{BANK_ACCOUNT_NO}-compact2.png?addInfo={quote(memo)}&accountName={quote(BANK_ACCOUNT_NAME)}{amt_param}"),
+        ("qrserver_emv", f"https://api.qrserver.com/v1/create-qr-code/?format=png&size=500x500&margin=20&data={quote(emv_payload)}"),
+        ("quickchart_emv", f"https://quickchart.io/qr?format=png&size=500&margin=2&text={quote(emv_payload)}"),
+    ]
+
+    results = []
+    headers = {"User-Agent": "Mozilla/5.0"}
+    timeout = aiohttp.ClientTimeout(total=12)
+
+    for ssl_opt in (None, False):
+        try:
+            connector = aiohttp.TCPConnector(ssl=ssl_opt) if ssl_opt is False else None
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers, connector=connector) as session:
+                for label, url in urls:
+                    try:
+                        async with session.get(url) as resp:
+                            ctype = resp.headers.get("Content-Type", "").lower()
+                            data = await resp.read()
+                            ext = _detect_img_ext(data)
+                            if resp.status == 200 and ext:
+                                logger.info(f"Tải QR [{label}] OK: {len(data)} bytes ({ext}, {ctype})")
+                                results.append((label, ext, data))
+                            else:
+                                logger.warning(
+                                    f"Bỏ qua [{label}]: HTTP {resp.status}, ctype={ctype}, size={len(data)}, head={data[:12]!r}"
+                                )
+                    except aiohttp.ClientConnectorCertificateError:
+                        raise
+                    except Exception as e:
+                        logger.warning(f"Lỗi tải QR [{label}]: {e}")
+            break
+        except aiohttp.ClientConnectorCertificateError as e:
+            logger.warning(f"Lỗi SSL Termux, thử lại không kiểm tra SSL: {e}")
+            continue
+    return results
+
+
+# ----------------- TELEGRAM BOT HANDLERS ----------------- #
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    ensure_user(user.id, user.full_name)
+    await update.message.reply_text(
+        home_text(user.first_name, user.id),
+        parse_mode="HTML",
+        reply_markup=home_keyboard(user.id),
+    )
+
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    data = query.data
+    user = query.from_user
+    user_id = user.id
+    logger.info(f"Callback: {data} | user={user_id}")
+    if data != "check_balance":
+        try:
+            await query.answer()
+        except Exception as e:
+            logger.warning(f"Lỗi query.answer(): {e}")
+
+    if data == "home":
+        ensure_user(user_id, user.full_name)
+        await safe_edit_or_send(
+            update, context, home_text(user.first_name, user_id), home_keyboard(user_id)
+        )
+
+    elif data == "stock":
+        items = get_grouped_stock()
+        if not items:
+            text = (
+                "📦 <b>KHO HÀNG HIỆN ĐANG TRỐNG</b>\n\n"
+                "Admin sẽ sớm bổ sung hàng mới. Vui lòng quay lại sau!"
+            )
+            keyboard = [
+                [InlineKeyboardButton("🔄 Làm mới", callback_data="stock")],
+                [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+            ]
+        else:
+            lines = ["📦 <b>BẢNG GIÁ & KHO HÀNG HIỆN CÓ</b>\n"]
+            for idx, item in enumerate(items, start=1):
+                safe_name = html.escape(item["name"])
+                lines.append(
+                    f"{idx}. <b>{safe_name}</b>\n"
+                    f"   └ Giá: <b>{fmt_vnd(item['price'])}</b>  •  Còn: <b>{item['qty']}</b>"
+                )
+            text = "\n".join(lines)
+            keyboard = [
+                [
+                    InlineKeyboardButton("🛒 Mua ngay", callback_data="buy_menu"),
+                    InlineKeyboardButton("🔄 Làm mới", callback_data="stock"),
+                ],
+                [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+            ]
+        await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
+
+    elif data == "buy_menu":
+        items = get_grouped_stock()
+        if not items:
+            await safe_edit_or_send(
+                update,
+                context,
+                "❌ <b>Hiện chưa có sản phẩm nào còn hàng để mua!</b>",
+                InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("🔙 Trang chủ", callback_data="home")]]
+                ),
+            )
+            return
+
+        balance = get_user_balance(user_id)
+        keyboard = []
+        for item in items:
+            label = f"🛒 {item['name']} • {fmt_vnd(item['price'])} ({item['qty']})"
+            # Dùng rep_id trong callback_data để không bao giờ vượt giới hạn 64 bytes
+            keyboard.append(
+                [InlineKeyboardButton(label, callback_data=f"buy_id|{item['rep_id']}")]
+            )
+        keyboard.append(
+            [
+                InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
+                InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
+            ]
+        )
+
+        text = (
+            f"🛒 <b>CHỌN SẢN PHẨM BẠN MUỐN MUA</b>\n"
+            f"💰 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n\n"
+            f"<i>Chọn sản phẩm bên dưới để xem chi tiết & xác nhận mua:</i>"
+        )
+        await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
+
+    elif data.startswith("buy_id|"):
+        rep_id = int(data.split("|", 1)[1])
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT product_name FROM accounts WHERE id = ?", (rep_id,)
+            ).fetchone()
+            if not row:
+                await safe_edit_or_send(
+                    update,
+                    context,
+                    "❌ <b>Sản phẩm không tồn tại hoặc đã hết hàng!</b>",
+                    InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("🔙 Chọn lại", callback_data="buy_menu")]]
+                    ),
+                )
+                return
+            product_name = row["product_name"]
+            qty = conn.execute(
+                "SELECT COUNT(*) AS c FROM accounts WHERE LOWER(TRIM(product_name)) = LOWER(TRIM(?)) AND status = 'AVAILABLE'",
+                (product_name,),
+            ).fetchone()["c"]
+
+        price = get_product_price(product_name)
+        balance = get_user_balance(user_id)
+        safe_name = html.escape(product_name)
+
+        if qty <= 0:
+            await safe_edit_or_send(
+                update,
+                context,
+                f"❌ <b>{safe_name}</b> vừa hết hàng!",
+                InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("🔙 Chọn lại", callback_data="buy_menu")]]
+                ),
+            )
+            return
+
+        if balance < price:
+            missing = price - balance
+            await safe_edit_or_send(
+                update,
+                context,
+                f"❌ <b>SỐ DƯ KHÔNG ĐỦ</b>\n\n"
+                f"<blockquote>"
+                f"📌 Sản phẩm: <b>{safe_name}</b>\n"
+                f"🏷 Giá bán: <b>{fmt_vnd(price)}</b>\n"
+                f"💰 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n"
+                f"📉 Còn thiếu: <b>{fmt_vnd(missing)}</b>"
+                f"</blockquote>",
+                InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                f"💵 Nạp nhanh {fmt_vnd(missing)}",
+                                callback_data=f"qr_amt|{missing}",
+                            )
+                        ],
+                        [InlineKeyboardButton("🔙 Quay lại", callback_data="buy_menu")],
+                    ]
+                ),
+            )
+            return
+
+        # Bước xác nhận mua để tránh bấm nhầm
+        await safe_edit_or_send(
+            update,
+            context,
+            f"🧾 <b>XÁC NHẬN ĐƠN HÀNG</b>\n\n"
+            f"<blockquote>"
+            f"📌 Sản phẩm: <b>{safe_name}</b>\n"
+            f"📦 Tồn kho: <b>{qty}</b>\n"
+            f"🏷 Thanh toán: <b>{fmt_vnd(price)}</b>\n"
+            f"💰 Số dư sau mua: <b>{fmt_vnd(balance - price)}</b>"
+            f"</blockquote>\n\n"
+            f"Bạn có chắc chắn muốn mua sản phẩm này?",
+            InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "✅ Xác nhận mua", callback_data=f"confirm_buy|{rep_id}"
+                        )
+                    ],
+                    [InlineKeyboardButton("🔙 Quay lại", callback_data="buy_menu")],
+                ]
+            ),
+        )
+
+    elif data.startswith("confirm_buy|"):
+        rep_id = int(data.split("|", 1)[1])
+
+        # Giao dịch nguyên tử (atomic) chống race condition / âm tiền
+        conn = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+
+            ref_row = cursor.execute(
+                "SELECT product_name FROM accounts WHERE id = ?", (rep_id,)
+            ).fetchone()
+            if not ref_row:
+                cursor.execute("ROLLBACK")
+                await safe_edit_or_send(
+                    update,
+                    context,
+                    "❌ Sản phẩm không còn khả dụng.",
+                    InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("🔙 Chọn lại", callback_data="buy_menu")]]
+                    ),
+                )
+                return
+
+            product_name = ref_row["product_name"]
+            p_key = product_name.strip().lower()
+            p_row = cursor.execute(
+                "SELECT price FROM product_prices WHERE product_key = ?", (p_key,)
+            ).fetchone()
+            if p_row:
+                price = int(p_row["price"])
+            else:
+                price = DEFAULT_PRICE
+                for r in cursor.execute("SELECT product_key, price FROM product_prices").fetchall():
+                    if r["product_key"] in p_key:
+                        price = int(r["price"])
+                        break
+
+            bal_row = cursor.execute(
+                "SELECT balance FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            current_balance = int(bal_row["balance"]) if bal_row else 0
+            if current_balance < price:
+                cursor.execute("ROLLBACK")
+                await safe_edit_or_send(
+                    update,
+                    context,
+                    f"❌ Số dư không đủ! Cần <b>{fmt_vnd(price)}</b>, hiện có <b>{fmt_vnd(current_balance)}</b>.",
+                    InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
+                                InlineKeyboardButton("🔙 Quay lại", callback_data="buy_menu"),
+                            ]
+                        ]
+                    ),
+                )
+                return
+
+            acc = cursor.execute(
+                """
+                SELECT id, account_info FROM accounts
+                WHERE LOWER(TRIM(product_name)) = LOWER(TRIM(?)) AND status = 'AVAILABLE'
+                ORDER BY id ASC LIMIT 1
+                """,
+                (product_name,),
+            ).fetchone()
+            if not acc:
+                cursor.execute("ROLLBACK")
+                await safe_edit_or_send(
+                    update,
+                    context,
+                    "❌ Rất tiếc, loại tài khoản này vừa hết hàng!",
+                    InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("🔙 Quay lại", callback_data="buy_menu")]]
+                    ),
+                )
+                return
+
+            acc_id = acc["id"]
+            account_info = acc["account_info"]
+
+            cursor.execute(
+                "UPDATE accounts SET status = 'SOLD', buyer_id = ?, sold_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'AVAILABLE'",
+                (user_id, acc_id),
+            )
+            cursor.execute(
+                "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                (price, user_id, price),
+            )
+            cursor.execute(
+                "INSERT INTO orders (user_id, product_name, account_info, price) VALUES (?, ?, ?, ?)",
+                (user_id, product_name, account_info, price),
+            )
+            order_id = cursor.lastrowid
+            new_balance = current_balance - price
+            cursor.execute("COMMIT")
+        except Exception as e:
+            logger.error(f"Lỗi mua hàng: {e}")
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            await safe_edit_or_send(
+                update,
+                context,
+                "⚠️ Có lỗi xảy ra khi xử lý đơn hàng. Chưa trừ tiền, vui lòng thử lại!",
+                InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("🔙 Quay lại", callback_data="buy_menu")]]
+                ),
+            )
+            return
+        finally:
+            conn.close()
+
+        safe_name = html.escape(product_name)
+        safe_info = html.escape(account_info)
+
+        await safe_edit_or_send(
+            update,
+            context,
+            f"✅ <b>MUA HÀNG THÀNH CÔNG (#{order_id})</b>\n\n"
+            f"<blockquote>"
+            f"📌 <b>Sản phẩm:</b> {safe_name}\n"
+            f"💸 <b>Đã trừ:</b> {fmt_vnd(price)}\n"
+            f"💰 <b>Số dư còn lại:</b> {fmt_vnd(new_balance)}"
+            f"</blockquote>\n\n"
+            f"🔑 <b>Thông tin tài khoản:</b>\n"
+            f"<pre>{safe_info}</pre>\n\n"
+            f"⚠️ <i>Vui lòng đổi thông tin ngay sau khi nhận hàng. Bạn có thể xem lại đơn trong mục Lịch sử.</i>",
+            InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🛒 Mua tiếp", callback_data="buy_menu"),
+                        InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
+                    ],
+                    [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+                ]
+            ),
+        )
+
+    elif data == "recharge" or data.startswith("qr_amt|"):
+        amount = 0
+        if data.startswith("qr_amt|"):
+            try:
+                amount = max(0, int(data.split("|", 1)[1]))
+            except ValueError:
+                amount = 0
+        qr_url, caption, markup = build_recharge_view(user_id, amount)
+        try:
+            await context.bot.send_chat_action(chat_id=user_id, action="upload_photo")
+        except Exception:
+            pass
+
+        candidates = await fetch_qr_candidates(user_id, amount)
+        sent = False
+        for label, ext, qr_bytes in candidates:
+            try:
+                photo_file = io.BytesIO(qr_bytes)
+                photo_file.name = f"vietqr_{user_id}_{amount}.{ext}"
+                await context.bot.send_photo(
+                    chat_id=user_id,
+                    photo=photo_file,
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                )
+                logger.info(f"Đã gửi ảnh QR [{label}] thành công!")
+                sent = True
+                break
+            except Exception as e:
+                logger.error(f"Telegram từ chối ảnh QR [{label}]: {e}")
+
+        if sent:
+            if query.message:
+                try:
+                    await query.message.delete()
+                except Exception:
+                    pass
+        else:
+            await safe_edit_or_send(update, context, caption, markup)
+
+    elif data == "check_balance":
+        balance = get_user_balance(user_id)
+        await query.answer(f"Số dư hiện tại: {fmt_vnd(balance)}", show_alert=True)
+
+    elif data == "me":
+        stats = get_user_stats(user_id)
+        safe_name = html.escape(user.full_name or "Người dùng")
+        text = (
+            f"👤 <b>HỒ SƠ TÀI KHOẢN</b>\n\n"
+            f"<blockquote>"
+            f"🪪 <b>Họ tên:</b> {safe_name}\n"
+            f"🆔 <b>Telegram ID:</b> <code>{user_id}</code>\n"
+            f"💰 <b>Số dư hiện tại:</b> <b>{fmt_vnd(stats['balance'])}</b>\n"
+            f"💵 <b>Tổng đã nạp:</b> {fmt_vnd(stats['total_deposit'])}\n"
+            f"🧾 <b>Tổng đơn đã mua:</b> {stats['orders']}"
+            f"</blockquote>"
+        )
+        keyboard = [
+            [
+                InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
+                InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
+            ],
+            [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+        ]
+        await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
+
+    elif data == "history_orders":
+        with get_db() as conn:
+            orders = conn.execute(
+                """
+                SELECT id, product_name, account_info, price, created_at
+                FROM orders WHERE user_id = ?
+                ORDER BY id DESC LIMIT 10
+                """,
+                (user_id,),
+            ).fetchall()
+
+        if not orders:
+            text = (
+                "📜 <b>LỊCH SỬ MUA HÀNG</b>\n\n"
+                "<i>Bạn chưa có đơn hàng nào.</i>"
+            )
+        else:
+            lines = ["📜 <b>10 ĐƠN HÀNG GẦN NHẤT</b>\n"]
+            for o in orders:
+                lines.append(
+                    f"• <b>#{o['id']}</b> — {html.escape(o['product_name'])} ({fmt_vnd(o['price'])})\n"
+                    f"  └ <code>{html.escape(o['account_info'])}</code>\n"
+                    f"  └ <i>{o['created_at']}</i>"
+                )
+            text = "\n".join(lines)
+
+        keyboard = [
+            [
+                InlineKeyboardButton("🧾 Đơn đã mua", callback_data="history_orders"),
+                InlineKeyboardButton("💵 Lịch sử nạp", callback_data="history_tx"),
+            ],
+            [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+        ]
+        await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
+
+    elif data == "history_tx":
+        with get_db() as conn:
+            txs = conn.execute(
+                """
+                SELECT id, amount, tx_type, note, created_at
+                FROM transactions WHERE user_id = ?
+                ORDER BY id DESC LIMIT 10
+                """,
+                (user_id,),
+            ).fetchall()
+
+        if not txs:
+            text = (
+                "💵 <b>LỊCH SỬ NẠP TIỀN</b>\n\n"
+                "<i>Chưa ghi nhận giao dịch nạp tiền nào.</i>"
+            )
+        else:
+            lines = ["💵 <b>10 GIAO DỊCH NẠP GẦN NHẤT</b>\n"]
+            for t in txs:
+                sign = "+" if t["amount"] >= 0 else ""
+                lines.append(
+                    f"• <b>{sign}{fmt_vnd(t['amount'])}</b> — {html.escape(t['tx_type'])}\n"
+                    f"  └ <i>{t['created_at']}</i>"
+                )
+            text = "\n".join(lines)
+
+        keyboard = [
+            [
+                InlineKeyboardButton("🧾 Đơn đã mua", callback_data="history_orders"),
+                InlineKeyboardButton("💵 Lịch sử nạp", callback_data="history_tx"),
+            ],
+            [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+        ]
+        await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
+
+    elif data == "support":
+        text = (
+            f"💬 <b>HỖ TRỢ KHÁCH HÀNG</b>\n\n"
+            f"CHÍNH SÁCH BẢO HÀNH (10 GIỜ):\n\n"
+            f"• Thời gian bảo hành: 10 giờ kể từ lúc mua hàng thành công,\n\n"
+            f"• Phạm vi: Đổi mới hoặc hoàn tiền nếu tài khoản/mã bị lỗi đăng nhập, sai thông tin hoặc không sử dụng được ngay khi nhận,\n\n"
+            f"• Không bảo hành: Khách đã đổi mật khẩu/thông tin, sử dụng sai nền tảng, vi phạm quy định dịch vụ hoặc quá thời hạn 10 giờ,\n\n"
+            f"• Liên hệ bảo hành: Gửi mã đơn hàng kèm ảnh chụp lỗi cho Admin @tqclone (hoặc Zalo 0376610252).\n\n"
+            f"Nếu cần hỗ trợ về đơn hàng hoặc nạp tiền, vui lòng liên hệ:\n\n"
+            f"<blockquote>"
+            f"👨‍💻 <b>Admin:</b> {html.escape(SUPPORT_ADMIN)}\n"
+            f"📱 <b>Zalo:</b> <code>{SUPPORT_ZALO}</code>\n"
+            f"👥 <b>Nhóm thông báo:</b> {SUPPORT_GROUP}"
+            f"</blockquote>"
+        )
+        keyboard = [
+            [InlineKeyboardButton("👥 Tham gia nhóm", url=SUPPORT_GROUP)],
+            [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+        ]
+        await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
+
+    elif data == "admin_panel":
+        if user_id not in ADMIN_IDS:
+            return
+        with get_db() as conn:
+            total_users = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
+            avail_acc = conn.execute(
+                "SELECT COUNT(*) AS c FROM accounts WHERE status = 'AVAILABLE'"
+            ).fetchone()["c"]
+            sold_acc = conn.execute(
+                "SELECT COUNT(*) AS c FROM accounts WHERE status = 'SOLD'"
+            ).fetchone()["c"]
+            revenue = conn.execute(
+                "SELECT COALESCE(SUM(price), 0) AS s FROM orders"
+            ).fetchone()["s"]
+
+        text = (
+            f"🛠 <b>BẢNG QUẢN TRỊ ADMIN</b>\n\n"
+            f"<blockquote>"
+            f"👥 Tổng thành viên: <b>{total_users}</b>\n"
+            f"📦 Tài khoản còn kho: <b>{avail_acc}</b>\n"
+            f"✅ Tài khoản đã bán: <b>{sold_acc}</b>\n"
+            f"💰 Doanh thu đơn hàng: <b>{fmt_vnd(revenue)}</b>"
+            f"</blockquote>\n\n"
+            f"<b>Các lệnh nhanh:</b>\n"
+            f"• <code>/themacc Tên SP | Thông tin acc</code>\n"
+            f"• <code>/import</code> — Nhập từ file <code>danhsach.txt</code>\n"
+            f"• <code>/setgia Tên SP | Giá_VNĐ</code>\n"
+            f"• <code>/cong [user_id] [số_tiền]</code>"
+        )
+        await safe_edit_or_send(
+            update,
+            context,
+            text,
+            InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("🔄 Làm mới", callback_data="admin_panel")],
+                    [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+                ]
+            ),
+        )
+
+
+# ----------------- ADMIN COMMANDS ----------------- #
+async def admin_import_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    try:
+        with open("danhsach.txt", "r", encoding="utf-8") as f:
+            lines = f.readlines()
+
+        count = 0
+        with get_db() as conn:
+            cursor = conn.cursor()
+            for line in lines:
+                line = line.strip()
+                if not line or line.startswith("#") or "|" not in line:
+                    continue
+                product_name, account_info = line.split("|", 1)
+                cursor.execute(
+                    "INSERT INTO accounts (product_name, account_info, status) VALUES (?, ?, 'AVAILABLE')",
+                    (product_name.strip(), account_info.strip()),
+                )
+                count += 1
+        await update.message.reply_text(
+            f"✅ <b>Import thành công {count} tài khoản từ tệp!</b>",
+            parse_mode="HTML",
+        )
+    except FileNotFoundError:
+        await update.message.reply_text(
+            "❌ Không tìm thấy tệp <code>danhsach.txt</code>!", parse_mode="HTML"
+        )
+    except Exception as e:
+        await update.message.reply_text(f"❌ Lỗi: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+
+
+async def admin_add_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    text_input = " ".join(context.args)
+    if "|" not in text_input:
+        await update.message.reply_text(
+            "❌ Sai cú pháp! Dùng:\n<code>/themacc Tên sản phẩm | Thông_tin_acc</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    product_name, account_info = text_input.split("|", 1)
+    product_name, account_info = product_name.strip(), account_info.strip()
+    if not product_name or not account_info:
+        await update.message.reply_text("❌ Tên sản phẩm và thông tin acc không được để trống!")
+        return
+
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO accounts (product_name, account_info, status) VALUES (?, ?, 'AVAILABLE')",
+            (product_name, account_info),
+        )
+
+    await update.message.reply_text(
+        f"✅ <b>Thêm tài khoản thành công!</b>\n\n"
+        f"📌 <b>Sản phẩm:</b> {html.escape(product_name)}\n"
+        f"📋 <b>Thông tin:</b> <code>{html.escape(account_info)}</code>",
+        parse_mode="HTML",
+    )
+
+
+async def admin_set_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    text_input = " ".join(context.args)
+    if "|" not in text_input:
+        await update.message.reply_text(
+            "❌ Sai cú pháp! Dùng:\n<code>/setgia Tên sản phẩm | Giá_tiền</code>",
+            parse_mode="HTML",
+        )
+        return
+    try:
+        name, price_str = text_input.split("|", 1)
+        name = name.strip()
+        price = int(price_str.strip().replace(".", "").replace(",", ""))
+        if price < 0:
+            raise ValueError("Giá phải >= 0")
+
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO product_prices (product_key, display_name, price)
+                VALUES (?, ?, ?)
+                ON CONFLICT(product_key) DO UPDATE SET display_name = ?, price = ?
+                """,
+                (name.lower(), name, price, name, price),
+            )
+        await update.message.reply_text(
+            f"✅ Đã cập nhật giá cho <b>{html.escape(name)}</b>: <b>{fmt_vnd(price)}</b>",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        await update.message.reply_text(f"❌ Lỗi: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+
+
+async def admin_add_money(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    try:
+        if len(context.args) < 2:
+            await update.message.reply_text(
+                "❌ Sai cú pháp! Dùng: <code>/cong [user_id] [số_tiền]</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        target_user_id = int(context.args[0])
+        amount = int(context.args[1])
+
+        update_user_balance(
+            target_user_id,
+            amount,
+            tx_type="ADMIN",
+            note=f"Admin {update.effective_user.id}",
+        )
+        new_balance = get_user_balance(target_user_id)
+        sign = "+" if amount >= 0 else ""
+
+        await update.message.reply_text(
+            f"✅ <b>Cập nhật số dư thành công!</b>\n"
+            f"👤 User ID: <code>{target_user_id}</code>\n"
+            f"💰 Biến động: <b>{sign}{fmt_vnd(amount)}</b>\n"
+            f"💳 Số dư mới: <b>{fmt_vnd(new_balance)}</b>",
+            parse_mode="HTML",
+        )
+
+        try:
+            await context.bot.send_message(
+                chat_id=target_user_id,
+                text=(
+                    f"🎉 <b>Số dư tài khoản đã được cập nhật!</b>\n\n"
+                    f"💰 Biến động: <b>{sign}{fmt_vnd(amount)}</b>\n"
+                    f"💳 Số dư mới: <b>{fmt_vnd(new_balance)}</b>"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+    except Exception as e:
+        await update.message.reply_text(f"❌ Lỗi: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+
+
+# ----------------- SEPAY WEBHOOK SERVER ----------------- #
+def extract_user_id(content: str) -> Optional[int]:
+    # Ưu tiên mẫu nội dung mới: NAP123456789
+    m = re.search(r"NAP\s*(\d{5,12})", content, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    # Tương thích ngược với mã nội dung chỉ gồm Telegram ID (9-11 chữ số)
+    m = re.search(r"\b(\d{9,11})\b", content)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+async def handle_sepay_webhook(request: web.Request):
+    try:
+        # Xác thực API Key của SePay để tránh giả mạo request cộng tiền
+        if REQUIRE_SEPAY_AUTH and SEPAY_API_TOKEN:
+            auth_header = request.headers.get("Authorization", "")
+            expected = f"Apikey {SEPAY_API_TOKEN}"
+            if auth_header.strip() != expected:
+                logger.warning("Từ chối SePay webhook: sai Authorization header")
+                return web.json_response({"status": "unauthorized"}, status=401)
+
+        data = await request.json()
+
+        # Chỉ xử lý giao dịch tiền vào
+        transfer_type = str(data.get("transferType", "in")).lower()
+        if transfer_type != "in":
+            return web.json_response({"status": "ignored_outgoing"}, status=200)
+
+        amount = int(data.get("transferAmount", 0))
+        if amount <= 0:
+            return web.json_response({"status": "ignored_amount"}, status=200)
+
+        content = str(data.get("content", ""))
+        tx_ref = str(data.get("id") or data.get("referenceCode") or "").strip() or None
+
+        target_user_id = extract_user_id(content)
+        if not target_user_id:
+            return web.json_response({"status": "no_user_id"}, status=200)
+
+        credited = update_user_balance(
+            target_user_id,
+            amount,
+            tx_type="SEPAY",
+            tx_ref=f"SEPAY_{tx_ref}" if tx_ref else None,
+            note=content[:200],
+        )
+        if not credited:
+            # Giao dịch đã được xử lý trước đó -> không cộng trùng
+            return web.json_response({"status": "duplicate_ignored"}, status=200)
+
+        new_balance = get_user_balance(target_user_id)
+        bot = request.app["bot"]
+
+        try:
+            await bot.send_message(
+                chat_id=target_user_id,
+                text=(
+                    f"🎉 <b>NẠP TIỀN TỰ ĐỘNG THÀNH CÔNG!</b>\n\n"
+                    f"<blockquote>"
+                    f"💰 Số tiền nạp: <b>+{fmt_vnd(amount)}</b>\n"
+                    f"💳 Số dư mới: <b>{fmt_vnd(new_balance)}</b>"
+                    f"</blockquote>"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+        for admin_id in ADMIN_IDS:
+            try:
+                await bot.send_message(
+                    chat_id=admin_id,
+                    text=(
+                        f"🔔 <b>Nạp tự động SePay</b>\n"
+                        f"👤 User ID: <code>{target_user_id}</code>\n"
+                        f"💰 Đã cộng: <b>+{fmt_vnd(amount)}</b>\n"
+                        f"📝 Nội dung: <code>{html.escape(content)}</code>"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+        return web.json_response({"status": "success"}, status=200)
+    except Exception as e:
+        logger.error(f"Lỗi xử lý SePay Webhook: {e}")
+        return web.json_response({"status": "error", "message": str(e)}, status=400)
+
+
+# ----------------- XỬ LÝ LỖI MẠNG & HỆ THỐNG ----------------- #
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    err = context.error
+    if isinstance(err, (NetworkError, TimedOut)):
+        logger.warning(f"Mất kết nối mạng tạm thời (bot đang tự thử lại): {err}")
+        return
+    logger.error("Lỗi không mong muốn:", exc_info=err)
+
+
+# ----------------- CHẠY ỨNG DỤNG ----------------- #
+async def main():
+    request = HTTPXRequest(
+        connect_timeout=20.0,
+        read_timeout=30.0,
+        write_timeout=20.0,
+        pool_timeout=20.0,
+    )
+    get_updates_request = HTTPXRequest(
+        connect_timeout=20.0,
+        read_timeout=35.0,
+        write_timeout=20.0,
+        pool_timeout=20.0,
+    )
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .request(request)
+        .get_updates_request(get_updates_request)
+        .build()
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("import", admin_import_file))
+    app.add_handler(CommandHandler("themacc", admin_add_account))
+    app.add_handler(CommandHandler("setgia", admin_set_price))
+    app.add_handler(CommandHandler("cong", admin_add_money))
+    app.add_handler(CallbackQueryHandler(button_handler))
+    app.add_error_handler(error_handler)
+
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling(timeout=25, drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+
+    web_app = web.Application()
+    web_app["bot"] = app.bot
+    web_app.router.add_post("/sepay-webhook", handle_sepay_webhook)
+
+    port = int(os.environ.get("PORT", 8080))
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+
+    logger.info(f"Bot & Webhook SePay đang chạy trên cổng {port}...")
+    await site.start()
+
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+        await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Đã dừng bot theo yêu cầu (Ctrl+C).")
