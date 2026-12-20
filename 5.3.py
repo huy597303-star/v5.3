@@ -31,11 +31,11 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # ----------------- CẤU HÌNH HỆ THỐNG ----------------- #
 # Khuyến nghị đặt biến môi trường khi deploy thực tế để bảo mật token
-TOKEN = os.getenv("BOT_TOKEN", "9124643930:AAGwIcWlz6DYBQXotvKC6RuiXncQH5vrjl0")
+TOKEN = os.getenv("BOT_TOKEN", "9251863262:AAHAZrXNxanHtTM1s0k4GWZfa7stZH93AQY")
 ADMIN_IDS = [8913526767]
 SEPAY_API_TOKEN = os.getenv(
     "SEPAY_API_TOKEN",
-    "059ECBF429740DB885B933B1F88580023A97D600BBE3D2CD5A855DC05367CE2C",
+    "9OAOWJ7EPNEIWSUMZ93V0OACREYI8U3JTFWS1LG7WVSK4DSCUCFZIX6XHFQNBE18",
 )
 REQUIRE_SEPAY_AUTH = True  # Bật kiểm tra Authorization header từ SePay
 
@@ -43,7 +43,8 @@ DB_PATH = "bot_store.db"
 DEFAULT_PRICE = 7000
 
 # Thông tin ngân hàng & VietQR
-BANK_CODE = "TPB"  # Mã ngân hàng VietQR (VPBank)
+BANK_CODE = "TPB"  # Mã ngân hàng VietQR (TPBank)
+BANK_BIN = "970423"  # Mã BIN chính thức của TPBank
 BANK_DISPLAY_NAME = "TPBANK"
 BANK_ACCOUNT_NO = "83862042009"
 BANK_ACCOUNT_NAME = "PHAM VAN TUNG"
@@ -482,13 +483,13 @@ def _detect_img_ext(data: bytes) -> Optional[str]:
 async def fetch_qr_candidates(user_id: int, amount: int) -> list:
     """Tải lần lượt các nguồn ảnh QR chuẩn PNG/JPEG để gửi sang Telegram."""
     memo = f"NAP{user_id}"
-    tpb_bin = "970423"
+    bank_bin = BANK_BIN  # 970423 = TPBank
     amt_param = f"&amount={amount}" if amount > 0 else ""
 
-    emv_payload = build_vietqr_payload(vpb_bin, BANK_ACCOUNT_NO, amount, memo)
+    emv_payload = build_vietqr_payload(bank_bin, BANK_ACCOUNT_NO, amount, memo)
     urls = [
-        ("vietqr_vpb", f"https://img.vietqr.io/image/{BANK_CODE}-{BANK_ACCOUNT_NO}-compact2.png?addInfo={quote(memo)}&accountName={quote(BANK_ACCOUNT_NAME)}{amt_param}"),
-        ("vietqr_bin", f"https://img.vietqr.io/image/{vpb_bin}-{BANK_ACCOUNT_NO}-compact2.png?addInfo={quote(memo)}&accountName={quote(BANK_ACCOUNT_NAME)}{amt_param}"),
+        ("vietqr_code", f"https://img.vietqr.io/image/{BANK_CODE}-{BANK_ACCOUNT_NO}-compact2.png?addInfo={quote(memo)}&accountName={quote(BANK_ACCOUNT_NAME)}{amt_param}"),
+        ("vietqr_bin", f"https://img.vietqr.io/image/{bank_bin}-{BANK_ACCOUNT_NO}-compact2.png?addInfo={quote(memo)}&accountName={quote(BANK_ACCOUNT_NAME)}{amt_param}"),
         ("qrserver_emv", f"https://api.qrserver.com/v1/create-qr-code/?format=png&size=500x500&margin=20&data={quote(emv_payload)}"),
         ("quickchart_emv", f"https://quickchart.io/qr?format=png&size=500&margin=2&text={quote(emv_payload)}"),
     ]
@@ -837,7 +838,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"</blockquote>\n\n"
             f"🔑 <b>Thông tin tài khoản:</b>\n"
             f"<pre>{safe_info}</pre>\n\n"
-            f"⚠️ <i>Vui lòng đổi thông tin ngay sau khi nhận hàng. Bạn có thể xem lại đơn trong mục Lịch sử.</i>",
+            f"⚠️ <i>Vui lòng đổi thông tin ngay sau khi nhận hàng. Bạn có thể xem lại đơn trong mục Lịch sử.</i>\n\n"
+            f"🛡 <b>Bảo hành 10 giờ</b> — nếu lỗi liên hệ {html.escape(SUPPORT_ADMIN)} hoặc Zalo <code>{SUPPORT_ZALO}</code>.",
             InlineKeyboardMarkup(
                 [
                     [
@@ -989,17 +991,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "support":
         text = (
             f"💬 <b>HỖ TRỢ KHÁCH HÀNG</b>\n\n"
-            f"CHÍNH SÁCH BẢO HÀNH (10 GIỜ):\n\n"
-            f"• Thời gian bảo hành: 10 giờ kể từ lúc mua hàng thành công,\n\n"
-            f"• Phạm vi: Đổi mới hoặc hoàn tiền nếu tài khoản/mã bị lỗi đăng nhập, sai thông tin hoặc không sử dụng được ngay khi nhận,\n\n"
-            f"• Không bảo hành: Khách đã đổi mật khẩu/thông tin, sử dụng sai nền tảng, vi phạm quy định dịch vụ hoặc quá thời hạn 10 giờ,\n\n"
-            f"• Liên hệ bảo hành: Gửi mã đơn hàng kèm ảnh chụp lỗi cho Admin @tqclone (hoặc Zalo 0376610252).\n\n"
             f"Nếu cần hỗ trợ về đơn hàng hoặc nạp tiền, vui lòng liên hệ:\n\n"
             f"<blockquote>"
             f"👨‍💻 <b>Admin:</b> {html.escape(SUPPORT_ADMIN)}\n"
             f"📱 <b>Zalo:</b> <code>{SUPPORT_ZALO}</code>\n"
             f"👥 <b>Nhóm thông báo:</b> {SUPPORT_GROUP}"
-            f"</blockquote>"
+            f"</blockquote>\n\n"
+            f"<blockquote>🛡 {html.escape(WARRANTY_POLICY)}</blockquote>"
         )
         keyboard = [
             [InlineKeyboardButton("👥 Tham gia nhóm", url=SUPPORT_GROUP)],
@@ -1330,6 +1328,10 @@ async def main():
 
     web_app = web.Application()
     web_app["bot"] = app.bot
+    async def healthcheck(_request):
+        return web.Response(text="Shop Clone 5.3 Bot is running!", status=200)
+
+    web_app.router.add_get("/", healthcheck)
     web_app.router.add_post("/sepay-webhook", handle_sepay_webhook)
 
     port = int(os.environ.get("PORT", 8080))
