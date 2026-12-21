@@ -17,7 +17,9 @@ from telegram.ext import (
     Application,
     CommandHandler,
     CallbackQueryHandler,
+    MessageHandler,
     ContextTypes,
+    filters,
 )
 
 # ----------------- LOGGING ----------------- #
@@ -31,7 +33,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # ----------------- CẤU HÌNH HỆ THỐNG ----------------- #
 # Khuyến nghị đặt biến môi trường khi deploy thực tế để bảo mật token
-TOKEN = os.getenv("BOT_TOKEN", "9124643930:AAGwIcWlz6DYBQXotvKC6RuiXncQH5vrjl0")
+TOKEN = os.getenv("BOT_TOKEN", "9251863262:AAHAZrXNxanHtTM1s0k4GWZfa7stZH93AQY")
 ADMIN_IDS = [8913526767]
 SEPAY_API_TOKEN = os.getenv(
     "SEPAY_API_TOKEN",
@@ -137,6 +139,21 @@ def init_db():
                 tx_type TEXT NOT NULL,
                 tx_ref TEXT UNIQUE,
                 note TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS deposit_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                full_name TEXT DEFAULT '',
+                amount INTEGER DEFAULT 0,
+                photo_file_id TEXT NOT NULL,
+                caption TEXT DEFAULT '',
+                status TEXT DEFAULT 'PENDING',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -422,6 +439,9 @@ def build_recharge_view(user_id: int, amount: int = 0):
             InlineKeyboardButton("100k", callback_data="qr_amt|100000"),
             InlineKeyboardButton("200k", callback_data="qr_amt|200000"),
             InlineKeyboardButton("500k", callback_data="qr_amt|500000"),
+        ],
+        [
+            InlineKeyboardButton("🧾 Đã chuyển khoản (Gửi bill)", callback_data="send_bill"),
         ],
         [
             InlineKeyboardButton("🔄 Kiểm tra số dư", callback_data="check_balance"),
@@ -1005,6 +1025,140 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
         await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
 
+    elif data == "send_bill":
+        context.user_data["awaiting_bill"] = True
+        text = (
+            f"🧾 <b>GỬI BILL CHUYỂN KHOẢN (DUYỆT TAY)</b>\n\n"
+            f"Dùng khi cổng nạp tự động tạm chậm/bảo trì.\n"
+            f"<blockquote>"
+            f"1. Gửi <b>ảnh chụp màn hình giao dịch</b> vào đây.\n"
+            f"2. Ghi kèm <b>số tiền</b> ở phần chú thích ảnh (ví dụ: <code>50000</code>).\n"
+            f"3. Admin kiểm tra và cộng tiền trực tiếp cho bạn."
+            f"</blockquote>"
+        )
+        await safe_edit_or_send(
+            update,
+            context,
+            text,
+            InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Huỷ gửi bill", callback_data="cancel_bill")]]
+            ),
+        )
+
+    elif data == "cancel_bill":
+        context.user_data["awaiting_bill"] = False
+        await safe_edit_or_send(
+            update, context, home_text(user.first_name, user_id), home_keyboard(user_id)
+        )
+
+    elif data.startswith("approve_bill|"):
+        if user_id not in ADMIN_IDS:
+            return
+        req_id = int(data.split("|", 1)[1])
+        with get_db() as conn:
+            req = conn.execute(
+                "SELECT * FROM deposit_requests WHERE id = ?", (req_id,)
+            ).fetchone()
+            if not req:
+                await query.answer("Không tìm thấy yêu cầu bill này!", show_alert=True)
+                return
+            if req["status"] != "PENDING":
+                await query.answer(f"Bill #{req_id} đã được xử lý ({req['status']}).", show_alert=True)
+                return
+            amt = int(req["amount"])
+            if amt <= 0:
+                await query.answer(
+                    f"Chưa rõ số tiền! Dùng lệnh: /duyet {req_id} <số_tiền>",
+                    show_alert=True,
+                )
+                return
+            conn.execute(
+                "UPDATE deposit_requests SET status = 'APPROVED' WHERE id = ?",
+                (req_id,),
+            )
+
+        target_uid = int(req["user_id"])
+        update_user_balance(
+            target_uid,
+            amt,
+            tx_type="BILL_MANUAL",
+            tx_ref=f"BILL_{req_id}",
+            note=f"Admin {user_id} duyệt bill #{req_id}",
+        )
+        new_bal = get_user_balance(target_uid)
+
+        try:
+            await query.edit_message_caption(
+                caption=(
+                    f"✅ <b>ĐÃ DUYỆT BILL #{req_id}</b>\n"
+                    f"👤 Khách: <code>{target_uid}</code>\n"
+                    f"💰 Đã cộng: <b>+{fmt_vnd(amt)}</b>\n"
+                    f"👨‍💻 Duyệt bởi: <code>{user_id}</code>"
+                ),
+                parse_mode="HTML",
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+
+        try:
+            await context.bot.send_message(
+                chat_id=target_uid,
+                text=(
+                    f"🎉 <b>BILL #{req_id} ĐÃ ĐƯỢC DUYỆT!</b>\n\n"
+                    f"<blockquote>"
+                    f"💰 Số tiền cộng: <b>+{fmt_vnd(amt)}</b>\n"
+                    f"💳 Số dư mới: <b>{fmt_vnd(new_bal)}</b>"
+                    f"</blockquote>"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    elif data.startswith("reject_bill|"):
+        if user_id not in ADMIN_IDS:
+            return
+        req_id = int(data.split("|", 1)[1])
+        with get_db() as conn:
+            req = conn.execute(
+                "SELECT * FROM deposit_requests WHERE id = ?", (req_id,)
+            ).fetchone()
+            if not req or req["status"] != "PENDING":
+                await query.answer("Bill này đã được xử lý hoặc không tồn tại!", show_alert=True)
+                return
+            conn.execute(
+                "UPDATE deposit_requests SET status = 'REJECTED' WHERE id = ?",
+                (req_id,),
+            )
+
+        target_uid = int(req["user_id"])
+        try:
+            await query.edit_message_caption(
+                caption=(
+                    f"❌ <b>ĐÃ TỪ CHỐI BILL #{req_id}</b>\n"
+                    f"👤 Khách: <code>{target_uid}</code>\n"
+                    f"👨‍💻 Xử lý bởi: <code>{user_id}</code>"
+                ),
+                parse_mode="HTML",
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+
+        try:
+            await context.bot.send_message(
+                chat_id=target_uid,
+                text=(
+                    f"❌ <b>Bill #{req_id} chưa được duyệt.</b>\n"
+                    f"Vui lòng kiểm tra lại ảnh chuyển khoản hoặc liên hệ {html.escape(SUPPORT_ADMIN)} "
+                    f"(Zalo <code>{SUPPORT_ZALO}</code>)."
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
     elif data == "admin_panel":
         if user_id not in ADMIN_IDS:
             return
@@ -1019,6 +1173,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             revenue = conn.execute(
                 "SELECT COALESCE(SUM(price), 0) AS s FROM orders"
             ).fetchone()["s"]
+            pending_bills = conn.execute(
+                "SELECT COUNT(*) AS c FROM deposit_requests WHERE status = 'PENDING'"
+            ).fetchone()["c"]
 
         text = (
             f"🛠 <b>BẢNG QUẢN TRỊ ADMIN</b>\n\n"
@@ -1026,13 +1183,18 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"👥 Tổng thành viên: <b>{total_users}</b>\n"
             f"📦 Tài khoản còn kho: <b>{avail_acc}</b>\n"
             f"✅ Tài khoản đã bán: <b>{sold_acc}</b>\n"
-            f"💰 Doanh thu đơn hàng: <b>{fmt_vnd(revenue)}</b>"
+            f"💰 Doanh thu đơn hàng: <b>{fmt_vnd(revenue)}</b>\n"
+            f"🧾 Bill chờ duyệt: <b>{pending_bills}</b>"
             f"</blockquote>\n\n"
             f"<b>Các lệnh nhanh:</b>\n"
             f"• <code>/themacc Tên SP | Thông tin acc</code>\n"
             f"• <code>/import</code> — Nhập từ file <code>danhsach.txt</code>\n"
             f"• <code>/setgia Tên SP | Giá_VNĐ</code>\n"
-            f"• <code>/cong [user_id] [số_tiền]</code>"
+            f"• <code>/cong [user_id] [số_tiền]</code>\n"
+            f"• <code>/loctrung</code> — Xoá acc bị thêm trùng trong kho\n"
+            f"• <code>/xemkho</code> — Xem ID từng acc trong kho\n"
+            f"• <code>/xoaacc [id]</code> — Xoá 1 acc theo ID\n"
+            f"• <code>/duyet [mã_bill] [số_tiền]</code> — Duyệt bill tay"
         )
         await safe_edit_or_send(
             update,
@@ -1192,6 +1354,233 @@ async def admin_add_money(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ Lỗi: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
 
 
+async def handle_bill_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.user_data.get("awaiting_bill"):
+        return
+    user = update.effective_user
+    msg = update.effective_message
+    if not msg or not msg.photo:
+        return
+
+    photo_file_id = msg.photo[-1].file_id
+    raw_caption = (msg.caption or "").strip()
+
+    # Tự nhận diện số tiền từ caption (ví dụ: "50000", "50.000", "50k")
+    amount = 0
+    m_k = re.search(r"(\d+(?:[.,]\d+)?)\s*k\b", raw_caption, re.IGNORECASE)
+    if m_k:
+        amount = int(float(m_k.group(1).replace(",", ".")) * 1000)
+    else:
+        m_num = re.search(r"(\d[\d.,]{2,})", raw_caption)
+        if m_num:
+            digits = re.sub(r"[^\d]", "", m_num.group(1))
+            if digits:
+                amount = int(digits)
+
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO deposit_requests (user_id, full_name, amount, photo_file_id, caption, status)
+            VALUES (?, ?, ?, ?, ?, 'PENDING')
+            """,
+            (user.id, user.full_name or "", amount, photo_file_id, raw_caption),
+        )
+        req_id = cursor.lastrowid
+
+    context.user_data["awaiting_bill"] = False
+
+    await msg.reply_text(
+        f"✅ <b>Đã nhận bill #{req_id}!</b>\n"
+        f"Số tiền ghi nhận: <b>{fmt_vnd(amount) if amount > 0 else 'Chờ Admin kiểm tra'}</b>\n"
+        f"<i>Admin sẽ kiểm tra và cộng tiền trong thời gian sớm nhất.</i>",
+        parse_mode="HTML",
+        reply_markup=home_keyboard(user.id),
+    )
+
+    amt_text = fmt_vnd(amount) if amount > 0 else "Chưa rõ (dùng /duyet)"
+    admin_caption = (
+        f"🧾 <b>BILL CHỜ DUYỆT #{req_id}</b>\n\n"
+        f"<blockquote>"
+        f"👤 Khách: <b>{html.escape(user.full_name or 'Người dùng')}</b>\n"
+        f"🆔 User ID: <code>{user.id}</code>\n"
+        f"💰 Số tiền: <b>{amt_text}</b>\n"
+        f"📝 Ghi chú: <code>{html.escape(raw_caption or 'Không có')}</code>"
+        f"</blockquote>\n"
+        f"<i>Nếu cần nhập lại số tiền: <code>/duyet {req_id} [số_tiền]</code></i>"
+    )
+    admin_kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Duyệt & Cộng", callback_data=f"approve_bill|{req_id}"),
+                InlineKeyboardButton("❌ Từ chối", callback_data=f"reject_bill|{req_id}"),
+            ]
+        ]
+    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await context.bot.send_photo(
+                chat_id=admin_id,
+                photo=photo_file_id,
+                caption=admin_caption,
+                parse_mode="HTML",
+                reply_markup=admin_kb,
+            )
+        except Exception as e:
+            logger.error(f"Không gửi được bill #{req_id} cho admin {admin_id}: {e}")
+
+
+async def admin_dedupe_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            DELETE FROM accounts
+            WHERE status = 'AVAILABLE'
+              AND id NOT IN (
+                  SELECT MIN(id)
+                  FROM accounts
+                  WHERE status = 'AVAILABLE'
+                  GROUP BY LOWER(TRIM(product_name)), TRIM(account_info)
+              )
+            """
+        )
+        removed = cursor.rowcount
+    await update.message.reply_text(
+        f"✅ <b>Đã lọc trùng kho hàng!</b>\n🗑 Số tài khoản bị trùng đã xoá: <b>{removed}</b>",
+        parse_mode="HTML",
+    )
+
+
+async def admin_list_stock_ids(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, product_name, account_info
+            FROM accounts
+            WHERE status = 'AVAILABLE'
+            ORDER BY id DESC LIMIT 25
+            """
+        ).fetchall()
+    if not rows:
+        await update.message.reply_text("📦 Kho đang trống!")
+        return
+    lines = ["📋 <b>25 TÀI KHOẢN MỚI NHẤT TRONG KHO:</b>\n"]
+    for r in rows:
+        short_info = (r["account_info"][:45] + "…") if len(r["account_info"]) > 45 else r["account_info"]
+        lines.append(
+            f"• ID <code>{r['id']}</code> | <b>{html.escape(r['product_name'][:25])}</b>\n"
+            f"  └ <code>{html.escape(short_info)}</code>"
+        )
+    lines.append("\n<i>Dùng <code>/xoaacc [ID]</code> để xoá 1 tài khoản.</i>")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def admin_delete_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if not context.args:
+        await update.message.reply_text(
+            "❌ Sai cú pháp! Dùng: <code>/xoaacc [id]</code>\nXem ID bằng lệnh <code>/xemkho</code>.",
+            parse_mode="HTML",
+        )
+        return
+    try:
+        acc_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("❌ ID phải là số nguyên!")
+        return
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT product_name, status FROM accounts WHERE id = ?", (acc_id,)
+        ).fetchone()
+        if not row:
+            await update.message.reply_text(f"❌ Không tìm thấy tài khoản ID <code>{acc_id}</code>.", parse_mode="HTML")
+            return
+        conn.execute("DELETE FROM accounts WHERE id = ? AND status = 'AVAILABLE'", (acc_id,))
+        deleted = conn.total_changes
+    if row["status"] != "AVAILABLE":
+        await update.message.reply_text(
+            f"⚠️ Tài khoản ID <code>{acc_id}</code> đã bán ({row['status']}), không xoá.",
+            parse_mode="HTML",
+        )
+        return
+    await update.message.reply_text(
+        f"✅ Đã xoá tài khoản ID <code>{acc_id}</code> ({html.escape(row['product_name'])}).",
+        parse_mode="HTML",
+    )
+
+
+async def admin_approve_bill(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if len(context.args) < 2:
+        await update.message.reply_text(
+            "❌ Sai cú pháp! Dùng: <code>/duyet [mã_bill] [số_tiền]</code>",
+            parse_mode="HTML",
+        )
+        return
+    try:
+        req_id = int(context.args[0])
+        amount = int(context.args[1].replace(".", "").replace(",", ""))
+        if amount <= 0:
+            raise ValueError("Số tiền phải > 0")
+    except ValueError as e:
+        await update.message.reply_text(f"❌ Tham số không hợp lệ: {e}")
+        return
+
+    with get_db() as conn:
+        req = conn.execute(
+            "SELECT * FROM deposit_requests WHERE id = ?", (req_id,)
+        ).fetchone()
+        if not req:
+            await update.message.reply_text(f"❌ Không tìm thấy bill #{req_id}.")
+            return
+        if req["status"] != "PENDING":
+            await update.message.reply_text(f"⚠️ Bill #{req_id} đã được xử lý ({req['status']}).")
+            return
+        conn.execute(
+            "UPDATE deposit_requests SET status = 'APPROVED', amount = ? WHERE id = ?",
+            (amount, req_id),
+        )
+
+    target_uid = int(req["user_id"])
+    update_user_balance(
+        target_uid,
+        amount,
+        tx_type="BILL_MANUAL",
+        tx_ref=f"BILL_{req_id}",
+        note=f"Admin {update.effective_user.id} duyệt bill #{req_id}",
+    )
+    new_bal = get_user_balance(target_uid)
+
+    await update.message.reply_text(
+        f"✅ <b>Đã duyệt bill #{req_id}</b>\n"
+        f"👤 User ID: <code>{target_uid}</code>\n"
+        f"💰 Đã cộng: <b>+{fmt_vnd(amount)}</b>\n"
+        f"💳 Số dư mới: <b>{fmt_vnd(new_bal)}</b>",
+        parse_mode="HTML",
+    )
+    try:
+        await context.bot.send_message(
+            chat_id=target_uid,
+            text=(
+                f"🎉 <b>BILL #{req_id} ĐÃ ĐƯỢC DUYỆT!</b>\n\n"
+                f"<blockquote>"
+                f"💰 Số tiền cộng: <b>+{fmt_vnd(amount)}</b>\n"
+                f"💳 Số dư mới: <b>{fmt_vnd(new_bal)}</b>"
+                f"</blockquote>"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+
 # ----------------- SEPAY WEBHOOK SERVER ----------------- #
 def extract_user_id(content: str) -> Optional[int]:
     # Ưu tiên mẫu nội dung mới: NAP123456789
@@ -1319,6 +1708,11 @@ async def main():
     app.add_handler(CommandHandler("themacc", admin_add_account))
     app.add_handler(CommandHandler("setgia", admin_set_price))
     app.add_handler(CommandHandler("cong", admin_add_money))
+    app.add_handler(CommandHandler("loctrung", admin_dedupe_accounts))
+    app.add_handler(CommandHandler("xemkho", admin_list_stock_ids))
+    app.add_handler(CommandHandler("xoaacc", admin_delete_account))
+    app.add_handler(CommandHandler("duyet", admin_approve_bill))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_bill_photo))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_error_handler(error_handler)
 
