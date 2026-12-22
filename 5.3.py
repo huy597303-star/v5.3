@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import html
 import io
 import logging
@@ -33,7 +34,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # ----------------- CẤU HÌNH HỆ THỐNG ----------------- #
 # Khuyến nghị đặt biến môi trường khi deploy thực tế để bảo mật token
-TOKEN = os.getenv("BOT_TOKEN", "9124643930:AAGwIcWlz6DYBQXotvKC6RuiXncQH5vrjl0")
+TOKEN = os.getenv("BOT_TOKEN", "9251863262:AAHAZrXNxanHtTM1s0k4GWZfa7stZH93AQY")
 ADMIN_IDS = [8913526767]
 SEPAY_API_TOKEN = os.getenv(
     "SEPAY_API_TOKEN",
@@ -871,6 +872,33 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ),
         )
 
+        # Báo ngay cho Admin biết acc nào vừa bán để tiện xoá trên GitHub / danhsach.txt
+        with get_db() as conn:
+            left_qty = conn.execute(
+                "SELECT COUNT(*) AS c FROM accounts WHERE LOWER(TRIM(product_name)) = LOWER(TRIM(?)) AND status = 'AVAILABLE'",
+                (product_name,),
+            ).fetchone()["c"]
+        admin_sale_msg = (
+            f"🛍 <b>ĐƠN HÀNG MỚI #{order_id}</b>\n\n"
+            f"<blockquote>"
+            f"👤 <b>Khách:</b> {html.escape(user.full_name or 'Người dùng')} (<code>{user_id}</code>)\n"
+            f"📌 <b>Sản phẩm:</b> {safe_name}\n"
+            f"💰 <b>Giá bán:</b> {fmt_vnd(price)}\n"
+            f"📦 <b>Còn lại trong kho:</b> <b>{left_qty}</b>"
+            f"</blockquote>\n\n"
+            f"🗑 <b>Acc đã bán (nhớ xoá khỏi GitHub/danhsach.txt):</b>\n"
+            f"<pre>{safe_info}</pre>"
+        )
+        for admin_id in ADMIN_IDS:
+            try:
+                await context.bot.send_message(
+                    chat_id=admin_id,
+                    text=admin_sale_msg,
+                    parse_mode="HTML",
+                )
+            except Exception as e:
+                logger.warning(f"Không gửi được thông báo đơn #{order_id} cho admin {admin_id}: {e}")
+
     elif data == "recharge" or data.startswith("qr_amt|"):
         amount = 0
         if data.startswith("qr_amt|"):
@@ -1159,6 +1187,45 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
+    elif data == "admin_sold":
+        if user_id not in ADMIN_IDS:
+            return
+        with get_db() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, user_id, product_name, account_info, price, created_at
+                FROM orders
+                ORDER BY id DESC LIMIT 15
+                """
+            ).fetchall()
+        if not rows:
+            text = "📦 <b>CHƯA CÓ TÀI KHOẢN NÀO ĐÃ BÁN</b>"
+        else:
+            lines = ["📦 <b>15 TÀI KHOẢN ĐÃ BÁN GẦN NHẤT</b>\n"]
+            for r in rows:
+                short_name = r["product_name"][:28]
+                lines.append(
+                    f"• <b>#{r['id']}</b> — {html.escape(short_name)} ({fmt_vnd(r['price'])})\n"
+                    f"  └ Khách: <code>{r['user_id']}</code> | <i>{r['created_at']}</i>\n"
+                    f"  └ <code>{html.escape(r['account_info'])}</code>"
+                )
+            lines.append("\n<i>Chạm vào dòng acc để copy & đối chiếu xoá khỏi danhsach.txt.</i>")
+            text = "\n".join(lines)
+        await safe_edit_or_send(
+            update,
+            context,
+            text,
+            InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🔄 Làm mới", callback_data="admin_sold"),
+                        InlineKeyboardButton("🛠 Quản trị", callback_data="admin_panel"),
+                    ],
+                    [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+                ]
+            ),
+        )
+
     elif data == "admin_panel":
         if user_id not in ADMIN_IDS:
             return
@@ -1194,7 +1261,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• <code>/loctrung</code> — Xoá acc bị thêm trùng trong kho\n"
             f"• <code>/xemkho</code> — Xem ID từng acc trong kho\n"
             f"• <code>/xoaacc [id]</code> — Xoá 1 acc theo ID\n"
-            f"• <code>/duyet [mã_bill] [số_tiền]</code> — Duyệt bill tay"
+            f"• <code>/duyet [mã_bill] [số_tiền]</code> — Duyệt bill tay\n"
+            f"• <code>/daban</code> — Xem lại 15 acc đã bán gần nhất"
         )
         await safe_edit_or_send(
             update,
@@ -1202,7 +1270,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text,
             InlineKeyboardMarkup(
                 [
-                    [InlineKeyboardButton("🔄 Làm mới", callback_data="admin_panel")],
+                    [
+                        InlineKeyboardButton("📦 Acc đã bán", callback_data="admin_sold"),
+                        InlineKeyboardButton("🔄 Làm mới", callback_data="admin_panel"),
+                    ],
                     [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
                 ]
             ),
@@ -1581,6 +1652,32 @@ async def admin_approve_bill(update: Update, context: ContextTypes.DEFAULT_TYPE)
         pass
 
 
+async def admin_sold_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, user_id, product_name, account_info, price, created_at
+            FROM orders
+            ORDER BY id DESC LIMIT 15
+            """
+        ).fetchall()
+    if not rows:
+        await update.message.reply_text("📦 Chưa có tài khoản nào đã bán.")
+        return
+    lines = ["📦 <b>15 TÀI KHOẢN ĐÃ BÁN GẦN NHẤT</b>\n"]
+    for r in rows:
+        short_name = r["product_name"][:28]
+        lines.append(
+            f"• <b>#{r['id']}</b> — {html.escape(short_name)} ({fmt_vnd(r['price'])})\n"
+            f"  └ Khách: <code>{r['user_id']}</code> | <i>{r['created_at']}</i>\n"
+            f"  └ <code>{html.escape(r['account_info'])}</code>"
+        )
+    lines.append("\n<i>Chạm vào dòng acc để copy & đối chiếu xoá khỏi danhsach.txt.</i>")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
 # ----------------- SEPAY WEBHOOK SERVER ----------------- #
 def extract_user_id(content: str) -> Optional[int]:
     # Ưu tiên mẫu nội dung mới: NAP123456789
@@ -1596,30 +1693,48 @@ def extract_user_id(content: str) -> Optional[int]:
 
 async def handle_sepay_webhook(request: web.Request):
     try:
-        # Xác thực API Key của SePay để tránh giả mạo request cộng tiền
-        if REQUIRE_SEPAY_AUTH and SEPAY_API_TOKEN:
-            auth_header = request.headers.get("Authorization", "")
-            expected = f"Apikey {SEPAY_API_TOKEN}"
-            if auth_header.strip() != expected:
-                logger.warning("Từ chối SePay webhook: sai Authorization header")
+        # Xác thực API Key linh hoạt (chấp nhận Apikey/Bearer không phân biệt hoa thường)
+        if REQUIRE_SEPAY_AUTH and SEPAY_API_TOKEN.strip():
+            auth_header = request.headers.get("Authorization", "").strip()
+            parts = auth_header.split(None, 1)
+            provided_key = ""
+            if len(parts) == 2 and parts[0].lower() in ("apikey", "bearer"):
+                provided_key = parts[1].strip()
+            elif auth_header:
+                provided_key = auth_header
+            if not provided_key or not hmac.compare_digest(provided_key, SEPAY_API_TOKEN.strip()):
+                logger.warning(
+                    f"Từ chối SePay webhook (401): header='{auth_header[:24]}...' "
+                    f"(kiểm tra SEPAY_API_TOKEN khớp với API Key trong SePay)"
+                )
                 return web.json_response({"status": "unauthorized"}, status=401)
 
         data = await request.json()
+        logger.info(
+            f"Nhận SePay webhook: id={data.get('id')} type={data.get('transferType')} "
+            f"amount={data.get('transferAmount')} content={data.get('content')!r}"
+        )
 
         # Chỉ xử lý giao dịch tiền vào
-        transfer_type = str(data.get("transferType", "in")).lower()
+        transfer_type = str(data.get("transferType", "in")).strip().lower()
         if transfer_type != "in":
             return web.json_response({"status": "ignored_outgoing"}, status=200)
 
-        amount = int(data.get("transferAmount", 0))
+        raw_amt = str(data.get("transferAmount", 0)).replace(",", "").strip()
+        amount = int(float(raw_amt)) if raw_amt else 0
         if amount <= 0:
             return web.json_response({"status": "ignored_amount"}, status=200)
 
-        content = str(data.get("content", ""))
+        # Ghép content + description + code để không bỏ sót NAP<user_id>
+        content = str(data.get("content", "") or "")
+        combined_text = " ".join(
+            str(data.get(k, "") or "") for k in ("content", "description", "code")
+        )
         tx_ref = str(data.get("id") or data.get("referenceCode") or "").strip() or None
 
-        target_user_id = extract_user_id(content)
+        target_user_id = extract_user_id(combined_text)
         if not target_user_id:
+            logger.info(f"Bỏ qua SePay webhook: không tìm thấy ID khách trong '{combined_text}'")
             return web.json_response({"status": "no_user_id"}, status=200)
 
         credited = update_user_balance(
@@ -1630,10 +1745,11 @@ async def handle_sepay_webhook(request: web.Request):
             note=content[:200],
         )
         if not credited:
-            # Giao dịch đã được xử lý trước đó -> không cộng trùng
+            logger.info(f"Bỏ qua giao dịch SePay trùng lặp: tx_ref={tx_ref}")
             return web.json_response({"status": "duplicate_ignored"}, status=200)
 
         new_balance = get_user_balance(target_user_id)
+        logger.info(f"AUTO CỘNG TIỀN OK: user={target_user_id} +{amount}đ -> {new_balance}đ")
         bot = request.app["bot"]
 
         try:
@@ -1648,8 +1764,8 @@ async def handle_sepay_webhook(request: web.Request):
                 ),
                 parse_mode="HTML",
             )
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"Không gửi được thông báo cộng tiền cho user {target_user_id}: {e}")
 
         for admin_id in ADMIN_IDS:
             try:
@@ -1712,6 +1828,7 @@ async def main():
     app.add_handler(CommandHandler("xemkho", admin_list_stock_ids))
     app.add_handler(CommandHandler("xoaacc", admin_delete_account))
     app.add_handler(CommandHandler("duyet", admin_approve_bill))
+    app.add_handler(CommandHandler("daban", admin_sold_accounts))
     app.add_handler(MessageHandler(filters.PHOTO, handle_bill_photo))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_error_handler(error_handler)
@@ -1727,6 +1844,7 @@ async def main():
 
     web_app.router.add_get("/", healthcheck)
     web_app.router.add_post("/sepay-webhook", handle_sepay_webhook)
+    web_app.router.add_post("/sepay-webhook/", handle_sepay_webhook)
 
     port = int(os.environ.get("PORT", 8080))
     runner = web.AppRunner(web_app)
