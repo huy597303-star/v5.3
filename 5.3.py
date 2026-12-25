@@ -34,7 +34,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # ----------------- CẤU HÌNH HỆ THỐNG ----------------- #
 # Khuyến nghị đặt biến môi trường khi deploy thực tế để bảo mật token
-TOKEN = os.getenv("BOT_TOKEN", "9124643930:AAGwIcWlz6DYBQXotvKC6RuiXncQH5vrjl0")
+TOKEN = os.getenv("BOT_TOKEN", "9251863262:AAHAZrXNxanHtTM1s0k4GWZfa7stZH93AQY")
 ADMIN_IDS = [8913526767]
 SEPAY_API_TOKEN = os.getenv(
     "SEPAY_API_TOKEN",
@@ -48,6 +48,8 @@ DB_PATH = os.getenv(
     "/data/bot_store.db" if os.path.isdir("/data") else "bot_store.db",
 )
 DEFAULT_PRICE = 7000
+REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
+REG_FB_MIN_QTY = 20  # Số lượng tối thiểu mỗi đơn reg FB thuê
 
 # Thông tin ngân hàng & VietQR
 BANK_CODE = "TPB"  # Mã ngân hàng VietQR (TPBank)
@@ -158,6 +160,21 @@ def init_db():
                 amount INTEGER DEFAULT 0,
                 photo_file_id TEXT NOT NULL,
                 caption TEXT DEFAULT '',
+                status TEXT DEFAULT 'PENDING',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS reg_orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                full_name TEXT DEFAULT '',
+                qty INTEGER NOT NULL,
+                unit_price INTEGER NOT NULL,
+                total_price INTEGER NOT NULL,
                 status TEXT DEFAULT 'PENDING',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -339,6 +356,9 @@ def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
             InlineKeyboardButton("👤 Tài khoản", callback_data="me"),
+        ],
+        [
+            InlineKeyboardButton("🧑‍💻 Reg FB thuê", callback_data="reg_fb"),
         ],
         [
             InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
@@ -1191,6 +1211,239 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
+    elif data == "reg_fb":
+        context.user_data["awaiting_reg_qty"] = True
+        balance = get_user_balance(user_id)
+        min_total = REG_FB_MIN_QTY * REG_FB_PRICE
+        text = (
+            f"🧑‍💻 <b>DỊCH VỤ REG ACC FACEBOOK THUÊ</b>\n\n"
+            f"<blockquote>"
+            f"🏷 <b>Đơn giá:</b> <b>{fmt_vnd(REG_FB_PRICE)}</b> / acc\n"
+            f"📦 <b>Số lượng tối thiểu:</b> <b>{REG_FB_MIN_QTY} acc</b> ({fmt_vnd(min_total)})\n"
+            f"💰 <b>Số dư hiện tại:</b> <b>{fmt_vnd(balance)}</b>"
+            f"</blockquote>\n\n"
+            f"👉 <i>Vui lòng nhập số lượng acc bạn muốn thuê (ví dụ: <code>20</code>, <code>50</code>, <code>100</code>):</i>"
+        )
+        await safe_edit_or_send(
+            update,
+            context,
+            text,
+            InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Huỷ", callback_data="reg_cancel_input")]]
+            ),
+        )
+
+    elif data == "reg_cancel_input":
+        context.user_data["awaiting_reg_qty"] = False
+        await safe_edit_or_send(
+            update, context, home_text(user.first_name, user_id), home_keyboard(user_id)
+        )
+
+    elif data.startswith("reg_confirm|"):
+        try:
+            qty = int(data.split("|", 1)[1])
+        except ValueError:
+            qty = 0
+        if qty < REG_FB_MIN_QTY:
+            await query.answer(f"Số lượng tối thiểu là {REG_FB_MIN_QTY} acc!", show_alert=True)
+            return
+
+        total_price = qty * REG_FB_PRICE
+        conn = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            cur = conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            bal_row = cur.execute(
+                "SELECT balance FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            cur_bal = int(bal_row["balance"]) if bal_row else 0
+            if cur_bal < total_price:
+                cur.execute("ROLLBACK")
+                missing = total_price - cur_bal
+                await safe_edit_or_send(
+                    update,
+                    context,
+                    f"❌ <b>SỐ DƯ KHÔNG ĐỦ</b>\n\n"
+                    f"<blockquote>"
+                    f"📦 Số lượng: <b>{qty} acc</b>\n"
+                    f"🏷 Tổng tiền: <b>{fmt_vnd(total_price)}</b>\n"
+                    f"💰 Số dư hiện tại: <b>{fmt_vnd(cur_bal)}</b>\n"
+                    f"📉 Còn thiếu: <b>{fmt_vnd(missing)}</b>"
+                    f"</blockquote>",
+                    InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton(
+                                    f"💵 Nạp nhanh {fmt_vnd(missing)}",
+                                    callback_data=f"qr_amt|{missing}",
+                                )
+                            ],
+                            [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+                        ]
+                    ),
+                )
+                return
+
+            cur.execute(
+                "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                (total_price, user_id, total_price),
+            )
+            cur.execute(
+                "INSERT INTO transactions (user_id, amount, tx_type, note) VALUES (?, ?, 'REG_FB', ?)",
+                (user_id, -total_price, f"Đặt reg FB thuê x{qty}"),
+            )
+            cur.execute(
+                """
+                INSERT INTO reg_orders (user_id, full_name, qty, unit_price, total_price, status)
+                VALUES (?, ?, ?, ?, ?, 'PENDING')
+                """,
+                (user_id, user.full_name or "", qty, REG_FB_PRICE, total_price),
+            )
+            reg_id = cur.lastrowid
+            new_bal = cur_bal - total_price
+            cur.execute("COMMIT")
+        except Exception as e:
+            logger.error(f"Lỗi tạo đơn reg FB: {e}")
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            await safe_edit_or_send(
+                update,
+                context,
+                "⚠️ Có lỗi khi đặt đơn, chưa trừ tiền. Vui lòng thử lại!",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Trang chủ", callback_data="home")]]),
+            )
+            return
+        finally:
+            conn.close()
+
+        await safe_edit_or_send(
+            update,
+            context,
+            f"✅ <b>ĐẶT ĐƠN REG FB THUÊ THÀNH CÔNG (#{reg_id})</b>\n\n"
+            f"<blockquote>"
+            f"📦 <b>Số lượng:</b> {qty} acc\n"
+            f"🏷 <b>Đơn giá:</b> {fmt_vnd(REG_FB_PRICE)}/acc\n"
+            f"💸 <b>Đã thanh toán:</b> {fmt_vnd(total_price)}\n"
+            f"💰 <b>Số dư còn lại:</b> {fmt_vnd(new_bal)}\n"
+            f"📌 <b>Trạng thái:</b> ⏳ Đang chờ xử lý"
+            f"</blockquote>\n\n"
+            f"<i>Admin đã nhận được đơn và sẽ xử lý sớm nhất.</i>",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Trang chủ", callback_data="home")]]),
+        )
+
+        admin_msg = (
+            f"🧑‍💻 <b>ĐƠN REG ACC FACEBOOK THUÊ #{reg_id}</b>\n\n"
+            f"<blockquote>"
+            f"📦 <b>Số lượng:</b> <b>{qty} acc</b>\n"
+            f"💰 <b>Tổng tiền:</b> <b>{fmt_vnd(total_price)}</b> ({fmt_vnd(REG_FB_PRICE)}/acc)\n"
+            f"👤 <b>Tên user:</b> {html.escape(user.full_name or 'Người dùng')}\n"
+            f"🆔 <b>ID user:</b> <code>{user_id}</code>\n"
+            f"📌 <b>Trạng thái:</b> ⏳ Đang chờ xử lý"
+            f"</blockquote>"
+        )
+        admin_kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("✅ Hoàn thành", callback_data=f"reg_done|{reg_id}"),
+                    InlineKeyboardButton("❌ Huỷ & Hoàn tiền", callback_data=f"reg_cancel|{reg_id}"),
+                ]
+            ]
+        )
+        for admin_id in ADMIN_IDS:
+            try:
+                await context.bot.send_message(
+                    chat_id=admin_id,
+                    text=admin_msg,
+                    parse_mode="HTML",
+                    reply_markup=admin_kb,
+                )
+            except Exception as e:
+                logger.warning(f"Không gửi được thông báo đơn reg #{reg_id} cho admin {admin_id}: {e}")
+
+    elif data.startswith("reg_done|"):
+        if user_id not in ADMIN_IDS:
+            return
+        reg_id = int(data.split("|", 1)[1])
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM reg_orders WHERE id = ?", (reg_id,)).fetchone()
+            if not row or row["status"] != "PENDING":
+                await query.answer("Đơn này đã được xử lý trước đó!", show_alert=True)
+                return
+            conn.execute("UPDATE reg_orders SET status = 'DONE' WHERE id = ?", (reg_id,))
+
+        await safe_edit_or_send(
+            update,
+            context,
+            f"✅ <b>ĐƠN REG FB THUÊ #{reg_id} — HOÀN THÀNH</b>\n\n"
+            f"<blockquote>"
+            f"📦 <b>Số lượng:</b> {row['qty']} acc\n"
+            f"👤 <b>Tên user:</b> {html.escape(row['full_name'] or 'Người dùng')}\n"
+            f"🆔 <b>ID user:</b> <code>{row['user_id']}</code>\n"
+            f"📌 <b>Trạng thái:</b> ✅ Đã hoàn thành"
+            f"</blockquote>",
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=int(row["user_id"]),
+                text=(
+                    f"🎉 <b>Đơn Reg FB thuê #{reg_id} ({row['qty']} acc) đã hoàn thành!</b>\n"
+                    f"Liên hệ {html.escape(SUPPORT_ADMIN)} (Zalo <code>{SUPPORT_ZALO}</code>) để nhận hàng nếu chưa thấy tin nhắn."
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    elif data.startswith("reg_cancel|"):
+        if user_id not in ADMIN_IDS:
+            return
+        reg_id = int(data.split("|", 1)[1])
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM reg_orders WHERE id = ?", (reg_id,)).fetchone()
+            if not row or row["status"] != "PENDING":
+                await query.answer("Đơn này đã được xử lý trước đó!", show_alert=True)
+                return
+            conn.execute("UPDATE reg_orders SET status = 'CANCELLED' WHERE id = ?", (reg_id,))
+
+        target_uid = int(row["user_id"])
+        refund_amt = int(row["total_price"])
+        update_user_balance(
+            target_uid,
+            refund_amt,
+            tx_type="REG_REFUND",
+            tx_ref=f"REG_REFUND_{reg_id}",
+            note=f"Hoàn tiền đơn reg FB #{reg_id}",
+        )
+        new_bal = get_user_balance(target_uid)
+
+        await safe_edit_or_send(
+            update,
+            context,
+            f"❌ <b>ĐƠN REG FB THUÊ #{reg_id} — ĐÃ HUỶ & HOÀN TIỀN</b>\n\n"
+            f"<blockquote>"
+            f"📦 <b>Số lượng:</b> {row['qty']} acc\n"
+            f"👤 <b>Tên user:</b> {html.escape(row['full_name'] or 'Người dùng')}\n"
+            f"🆔 <b>ID user:</b> <code>{target_uid}</code>\n"
+            f"💸 <b>Đã hoàn:</b> +{fmt_vnd(refund_amt)}\n"
+            f"📌 <b>Trạng thái:</b> ❌ Đã huỷ"
+            f"</blockquote>",
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=target_uid,
+                text=(
+                    f"❌ <b>Đơn Reg FB thuê #{reg_id} ({row['qty']} acc) đã được huỷ.</b>\n"
+                    f"💸 Đã hoàn lại: <b>+{fmt_vnd(refund_amt)}</b>\n"
+                    f"💳 Số dư mới: <b>{fmt_vnd(new_bal)}</b>"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
     elif data == "admin_sold":
         if user_id not in ADMIN_IDS:
             return
@@ -1247,6 +1500,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pending_bills = conn.execute(
                 "SELECT COUNT(*) AS c FROM deposit_requests WHERE status = 'PENDING'"
             ).fetchone()["c"]
+            pending_regs = conn.execute(
+                "SELECT COUNT(*) AS c FROM reg_orders WHERE status = 'PENDING'"
+            ).fetchone()["c"]
 
         text = (
             f"🛠 <b>BẢNG QUẢN TRỊ ADMIN</b>\n\n"
@@ -1255,7 +1511,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📦 Tài khoản còn kho: <b>{avail_acc}</b>\n"
             f"✅ Tài khoản đã bán: <b>{sold_acc}</b>\n"
             f"💰 Doanh thu đơn hàng: <b>{fmt_vnd(revenue)}</b>\n"
-            f"🧾 Bill chờ duyệt: <b>{pending_bills}</b>"
+            f"🧾 Bill chờ duyệt: <b>{pending_bills}</b>\n"
+            f"🧑‍💻 Đơn Reg FB chờ xử lý: <b>{pending_regs}</b>"
             f"</blockquote>\n\n"
             f"<b>Các lệnh nhanh:</b>\n"
             f"• <code>/themacc Tên SP | Thông tin acc</code>\n"
@@ -1287,28 +1544,52 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ----------------- ADMIN COMMANDS ----------------- #
+def import_accounts_from_text(text_content: str) -> tuple:
+    """Nhập tài khoản từ văn bản, tự động bỏ qua mọi acc đã tồn tại (đang bán HOẶC đã bán)."""
+    added = 0
+    skipped = 0
+    with get_db() as conn:
+        cursor = conn.cursor()
+        existing = {
+            (r["p_key"], r["a_info"])
+            for r in cursor.execute(
+                "SELECT LOWER(TRIM(product_name)) AS p_key, TRIM(account_info) AS a_info FROM accounts"
+            ).fetchall()
+        }
+        for line in text_content.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "|" not in line:
+                continue
+            product_name, account_info = line.split("|", 1)
+            p_name = product_name.strip()
+            a_info = account_info.strip()
+            if not p_name or not a_info:
+                continue
+            key = (p_name.lower(), a_info)
+            if key in existing:
+                skipped += 1
+                continue
+            cursor.execute(
+                "INSERT INTO accounts (product_name, account_info, status) VALUES (?, ?, 'AVAILABLE')",
+                (p_name, a_info),
+            )
+            existing.add(key)
+            added += 1
+    return added, skipped
+
+
 async def admin_import_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
         return
     try:
         with open("danhsach.txt", "r", encoding="utf-8") as f:
-            lines = f.readlines()
+            text_content = f.read()
 
-        count = 0
-        with get_db() as conn:
-            cursor = conn.cursor()
-            for line in lines:
-                line = line.strip()
-                if not line or line.startswith("#") or "|" not in line:
-                    continue
-                product_name, account_info = line.split("|", 1)
-                cursor.execute(
-                    "INSERT INTO accounts (product_name, account_info, status) VALUES (?, ?, 'AVAILABLE')",
-                    (product_name.strip(), account_info.strip()),
-                )
-                count += 1
+        added, skipped = import_accounts_from_text(text_content)
         await update.message.reply_text(
-            f"✅ <b>Import thành công {count} tài khoản từ tệp!</b>",
+            f"✅ <b>Import từ <code>danhsach.txt</code> hoàn tất!</b>\n"
+            f"➕ Đã thêm mới: <b>{added}</b> tài khoản\n"
+            f"⏭ Tự bỏ qua (trùng / đã bán): <b>{skipped}</b>",
             parse_mode="HTML",
         )
     except FileNotFoundError:
@@ -1758,26 +2039,11 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
         raw_bytes = await tg_file.download_as_bytearray()
         text_content = raw_bytes.decode("utf-8", errors="ignore")
 
-        count = 0
-        with get_db() as conn:
-            cursor = conn.cursor()
-            for line in text_content.splitlines():
-                line = line.strip()
-                if not line or line.startswith("#") or "|" not in line:
-                    continue
-                product_name, account_info = line.split("|", 1)
-                p_name = product_name.strip()
-                a_info = account_info.strip()
-                if p_name and a_info:
-                    cursor.execute(
-                        "INSERT INTO accounts (product_name, account_info, status) VALUES (?, ?, 'AVAILABLE')",
-                        (p_name, a_info),
-                    )
-                    count += 1
-
+        added, skipped = import_accounts_from_text(text_content)
         await update.effective_message.reply_text(
-            f"✅ <b>Nhập kho từ file <code>{html.escape(doc.file_name or 'list.txt')}</code> thành công!</b>\n"
-            f"📦 Đã thêm: <b>{count}</b> tài khoản.",
+            f"✅ <b>Nhập kho từ file <code>{html.escape(doc.file_name or 'list.txt')}</code> hoàn tất!</b>\n"
+            f"➕ Đã thêm mới: <b>{added}</b> tài khoản\n"
+            f"⏭ Tự bỏ qua (trùng / đã bán): <b>{skipped}</b>",
             parse_mode="HTML",
         )
     except Exception as e:
@@ -1785,6 +2051,79 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(
             f"❌ Lỗi nhập file: <code>{html.escape(str(e))}</code>", parse_mode="HTML"
         )
+
+
+async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.user_data.get("awaiting_reg_qty"):
+        return
+    msg = update.effective_message
+    user = update.effective_user
+    raw = (msg.text or "").strip()
+    if not raw.isdigit():
+        await msg.reply_text(
+            f"❌ Vui lòng chỉ nhập <b>số lượng</b> bằng chữ số (tối thiểu <b>{REG_FB_MIN_QTY}</b>).",
+            parse_mode="HTML",
+        )
+        return
+    qty = int(raw)
+    if qty < REG_FB_MIN_QTY:
+        await msg.reply_text(
+            f"❌ Số lượng tối thiểu là <b>{REG_FB_MIN_QTY} acc</b>. Vui lòng nhập lại!",
+            parse_mode="HTML",
+        )
+        return
+
+    context.user_data["awaiting_reg_qty"] = False
+    total_price = qty * REG_FB_PRICE
+    balance = get_user_balance(user.id)
+
+    if balance < total_price:
+        missing = total_price - balance
+        await msg.reply_text(
+            f"❌ <b>SỐ DƯ KHÔNG ĐỦ</b>\n\n"
+            f"<blockquote>"
+            f"📦 Số lượng: <b>{qty} acc</b>\n"
+            f"🏷 Đơn giá: <b>{fmt_vnd(REG_FB_PRICE)}/acc</b>\n"
+            f"💰 Tổng thanh toán: <b>{fmt_vnd(total_price)}</b>\n"
+            f"💳 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n"
+            f"📉 Còn thiếu: <b>{fmt_vnd(missing)}</b>"
+            f"</blockquote>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            f"💵 Nạp nhanh {fmt_vnd(missing)}",
+                            callback_data=f"qr_amt|{missing}",
+                        )
+                    ],
+                    [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+                ]
+            ),
+        )
+        return
+
+    await msg.reply_text(
+        f"🧾 <b>XÁC NHẬN ĐƠN REG ACC FACEBOOK THUÊ</b>\n\n"
+        f"<blockquote>"
+        f"📦 <b>Số lượng:</b> {qty} acc\n"
+        f"🏷 <b>Đơn giá:</b> {fmt_vnd(REG_FB_PRICE)}/acc\n"
+        f"💸 <b>Tổng thanh toán:</b> {fmt_vnd(total_price)}\n"
+        f"💰 <b>Số dư sau đặt:</b> {fmt_vnd(balance - total_price)}"
+        f"</blockquote>\n\n"
+        f"Bạn có chắc chắn muốn đặt đơn này?",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "✅ Xác nhận đặt đơn", callback_data=f"reg_confirm|{qty}"
+                    )
+                ],
+                [InlineKeyboardButton("❌ Huỷ", callback_data="reg_cancel_input")],
+            ]
+        ),
+    )
 
 
 # ----------------- SEPAY WEBHOOK SERVER ----------------- #
@@ -1935,6 +2274,7 @@ async def main():
     app.add_handler(CommandHandler("cong", admin_add_money))
     app.add_handler(CommandHandler("tru", admin_subtract_money))
     app.add_handler(MessageHandler(filters.Document.FileExtension("txt"), handle_txt_import))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_reg_qty_text))
     app.add_handler(CommandHandler("loctrung", admin_dedupe_accounts))
     app.add_handler(CommandHandler("xemkho", admin_list_stock_ids))
     app.add_handler(CommandHandler("xoaacc", admin_delete_account))
