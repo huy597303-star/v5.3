@@ -42,7 +42,11 @@ SEPAY_API_TOKEN = os.getenv(
 )
 REQUIRE_SEPAY_AUTH = True  # Bật kiểm tra Authorization header từ SePay
 
-DB_PATH = "bot_store.db"
+# Tự động dùng Railway Volume (/data) nếu có để không mất dữ liệu khi deploy lại
+DB_PATH = os.getenv(
+    "DB_PATH",
+    "/data/bot_store.db" if os.path.isdir("/data") else "bot_store.db",
+)
 DEFAULT_PRICE = 7000
 
 # Thông tin ngân hàng & VietQR
@@ -1262,7 +1266,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• <code>/xemkho</code> — Xem ID từng acc trong kho\n"
             f"• <code>/xoaacc [id]</code> — Xoá 1 acc theo ID\n"
             f"• <code>/duyet [mã_bill] [số_tiền]</code> — Duyệt bill tay\n"
-            f"• <code>/daban</code> — Xem lại 15 acc đã bán gần nhất"
+            f"• <code>/tru [user_id] [số_tiền]</code> — Trừ tiền user\n"
+            f"• <code>/daban</code> — Xem lại 15 acc đã bán gần nhất\n"
+            f"• <i>Hoặc gửi thẳng file <code>.txt</code> vào chat để nhập kho (khỏi sửa GitHub)</i>"
         )
         await safe_edit_or_send(
             update,
@@ -1678,6 +1684,109 @@ async def admin_sold_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
+async def admin_subtract_money(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if len(context.args) < 2:
+        await update.message.reply_text(
+            "❌ Sai cú pháp! Dùng: <code>/tru [user_id] [số_tiền]</code>",
+            parse_mode="HTML",
+        )
+        return
+    try:
+        target_user_id = int(context.args[0])
+        amount = abs(int(context.args[1].replace(".", "").replace(",", "")))
+        if amount <= 0:
+            raise ValueError("Số tiền phải > 0")
+    except ValueError as e:
+        await update.message.reply_text(f"❌ Tham số không hợp lệ: {e}")
+        return
+
+    current_bal = get_user_balance(target_user_id)
+    deduct = min(amount, current_bal)  # Không để số dư bị âm
+    if deduct <= 0:
+        await update.message.reply_text(
+            f"⚠️ User <code>{target_user_id}</code> đang có số dư <b>0đ</b>, không thể trừ thêm.",
+            parse_mode="HTML",
+        )
+        return
+
+    update_user_balance(
+        target_user_id,
+        -deduct,
+        tx_type="ADMIN_SUB",
+        note=f"Admin {update.effective_user.id} trừ tiền",
+    )
+    new_balance = get_user_balance(target_user_id)
+
+    extra = (
+        f"\n<i>(Khách chỉ còn {fmt_vnd(current_bal)} nên đã trừ tối đa về 0đ.)</i>"
+        if deduct < amount
+        else ""
+    )
+    await update.message.reply_text(
+        f"✅ <b>Đã trừ tiền thành công!</b>\n"
+        f"👤 User ID: <code>{target_user_id}</code>\n"
+        f"💸 Đã trừ: <b>-{fmt_vnd(deduct)}</b>\n"
+        f"💳 Số dư mới: <b>{fmt_vnd(new_balance)}</b>{extra}",
+        parse_mode="HTML",
+    )
+    try:
+        await context.bot.send_message(
+            chat_id=target_user_id,
+            text=(
+                f"ℹ️ <b>Số dư tài khoản đã được Admin điều chỉnh.</b>\n\n"
+                f"💸 Đã trừ: <b>-{fmt_vnd(deduct)}</b>\n"
+                f"💳 Số dư mới: <b>{fmt_vnd(new_balance)}</b>"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+
+async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Cho phép Admin gửi thẳng file .txt vào chat Telegram để nhập kho (không cần redeploy GitHub)."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    doc = update.effective_message.document if update.effective_message else None
+    if not doc or not (doc.file_name or "").lower().endswith(".txt"):
+        return
+
+    try:
+        tg_file = await doc.get_file()
+        raw_bytes = await tg_file.download_as_bytearray()
+        text_content = raw_bytes.decode("utf-8", errors="ignore")
+
+        count = 0
+        with get_db() as conn:
+            cursor = conn.cursor()
+            for line in text_content.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "|" not in line:
+                    continue
+                product_name, account_info = line.split("|", 1)
+                p_name = product_name.strip()
+                a_info = account_info.strip()
+                if p_name and a_info:
+                    cursor.execute(
+                        "INSERT INTO accounts (product_name, account_info, status) VALUES (?, ?, 'AVAILABLE')",
+                        (p_name, a_info),
+                    )
+                    count += 1
+
+        await update.effective_message.reply_text(
+            f"✅ <b>Nhập kho từ file <code>{html.escape(doc.file_name or 'list.txt')}</code> thành công!</b>\n"
+            f"📦 Đã thêm: <b>{count}</b> tài khoản.",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        logger.error(f"Lỗi import file txt qua Telegram: {e}")
+        await update.effective_message.reply_text(
+            f"❌ Lỗi nhập file: <code>{html.escape(str(e))}</code>", parse_mode="HTML"
+        )
+
+
 # ----------------- SEPAY WEBHOOK SERVER ----------------- #
 def extract_user_id(content: str) -> Optional[int]:
     # Ưu tiên mẫu nội dung mới: NAP123456789
@@ -1824,6 +1933,8 @@ async def main():
     app.add_handler(CommandHandler("themacc", admin_add_account))
     app.add_handler(CommandHandler("setgia", admin_set_price))
     app.add_handler(CommandHandler("cong", admin_add_money))
+    app.add_handler(CommandHandler("tru", admin_subtract_money))
+    app.add_handler(MessageHandler(filters.Document.FileExtension("txt"), handle_txt_import))
     app.add_handler(CommandHandler("loctrung", admin_dedupe_accounts))
     app.add_handler(CommandHandler("xemkho", admin_list_stock_ids))
     app.add_handler(CommandHandler("xoaacc", admin_delete_account))
