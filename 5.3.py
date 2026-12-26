@@ -57,6 +57,11 @@ BANK_BIN = "970423"  # Mã BIN chính thức của TPBank
 BANK_DISPLAY_NAME = "TPBANK"
 BANK_ACCOUNT_NO = "83862042009"
 BANK_ACCOUNT_NAME = "PHAM VAN TUNG"
+BANK_CODE = "TCB"
+BANK_BIN = "970407"
+BANK_DISPLAY_NAME = "TECHCOMBANK"
+BANK_ACCOUNT_NO = "9096123456789"
+BANK_ACCOUNT_NAME = "PHAM VAN TUNG"
 
 # Thông tin hỗ trợ (đồng bộ toàn hệ thống)
 SUPPORT_ADMIN = "@tqclone"
@@ -374,7 +379,7 @@ def home_text(user_name: str, user_id: int) -> str:
     stats = get_user_stats(user_id)
     safe_name = html.escape(user_name or "Quý khách")
     return (
-        f"🛍 <b>CỬA HÀNG TỰ ĐỘNG V4.1</b>\n"
+        f"🛍 <b>CỬA HÀNG TỰ ĐỘNG V5.3.12</b>\n"
         f"Xin chào, <b>{safe_name}</b>!\n\n"
         f"<blockquote>"
         f"🆔 ID tài khoản: <code>{user_id}</code>\n"
