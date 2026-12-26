@@ -53,20 +53,13 @@ REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
 REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
 
 # Thông tin ngân hàng & VietQR
-# Danh sách ngân hàng hiển thị đồng thời 2 mã QR (TPBank + Techcombank)
+# Danh sách ngân hàng nhận tiền (TPBank)
 BANK_ACCOUNTS = [
     {
         "code": "TPB",
         "bin": "970423",
         "display_name": "TPBANK",
         "account_no": "83862042009",
-        "account_name": "PHAM VAN TUNG",
-    },
-    {
-        "code": "TCB",
-        "bin": "970407",
-        "display_name": "TECHCOMBANK",
-        "account_no": "9096123456789",
         "account_name": "PHAM VAN TUNG",
     },
 ]
@@ -471,13 +464,13 @@ def build_recharge_view(user_id: int, amount: int = 0):
     banks_text = "\n\n".join(bank_blocks)
 
     caption = (
-        f"💰 <b>THÔNG TIN CHUYỂN KHOẢN ({len(BANK_ACCOUNTS)} NGÂN HÀNG)</b>\n\n"
+        f"💰 <b>THÔNG TIN CHUYỂN KHOẢN</b>\n\n"
         f"<blockquote>"
         f"{banks_text}\n\n"
         f"{amount_line}"
         f"📝 <b>Nội dung (bắt buộc):</b> <code>{memo}</code>"
         f"</blockquote>\n\n"
-        f"⚡ <i>Quét 1 trong {len(BANK_ACCOUNTS)} mã VietQR phía trên hoặc chạm vào STK / nội dung để sao chép.\n"
+        f"⚡ <i>Quét mã VietQR phía trên hoặc chạm vào STK / nội dung để sao chép.\n"
         f"Hệ thống cộng tiền tự động 24/7 sau 5–30 giây.</i>"
     )
     keyboard = [
