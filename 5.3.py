@@ -2,6 +2,7 @@ import asyncio
 import hmac
 import html
 import io
+import json
 import logging
 import os
 from typing import Optional
@@ -1279,9 +1280,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📦 <b>Số lượng tối thiểu:</b> <b>{REG_FB_MIN_QTY} acc</b> ({fmt_vnd(min_total)})\n"
             f"💰 <b>Số dư hiện tại:</b> <b>{fmt_vnd(balance)}</b>"
             f"</blockquote>\n\n"
-            f"Bạn vui lòng nhập số lượng >5 dưới 5 bot không hỗ trợ đi đơn cho bạn.\n\n"
+            f"Bạn vui lòng nhập số lượng >= 5, dưới 5 bot không hỗ trợ đi đơn cho bạn.\n\n"
             f"thời gian chờ có thể kéo dài từ 24-48 tiếng kể từ khi tạo đơn thành công, do số lượng đơn nhiều thời gian chờ có thể hơi lâu, nếu có vượt quá thời gian quy định thì hãy liên hệ admin ở phần hỗ trợ của bot \n\n"
-            f"KÍNH CHÚC QUÝ KHÁCH MỘT NGÀY TỐT LÀNH VÀ ÀNH PHÚC. TRÂN TRỌNG CẢM ƠN!🥰🥰❤️❤️\n\n"
+            f"KÍNH CHÚC QUÝ KHÁCH MỘT NGÀY TỐT LÀNH VÀ HẠNH PHÚC. TRÂN TRỌNG CẢM ƠN!🥰🥰❤️❤️\n\n"
         )
         await safe_edit_or_send(
             update,
@@ -2361,7 +2362,42 @@ async def handle_sepay_webhook(request: web.Request):
                 )
                 return web.json_response({"status": "unauthorized"}, status=401)
 
-        data = await request.json()
+        raw_body = await request.read()
+        content_type = request.headers.get("Content-Type", "")
+        text_body = raw_body.decode("utf-8-sig", errors="replace").strip()
+
+        if not text_body:
+            logger.warning(
+                f"SePay webhook gửi body RỖNG (method={request.method}, "
+                f"url={request.url}, content_type='{content_type}')"
+            )
+            return web.json_response(
+                {"status": "empty_body", "message": "Body rỗng - kiểm tra URL https:// và Content-Type application/json trên SePay"},
+                status=200,
+            )
+
+        data = None
+        try:
+            data = json.loads(text_body)
+        except json.JSONDecodeError:
+            # Hỗ trợ dự phòng nếu SePay gửi form-urlencoded
+            try:
+                from urllib.parse import parse_qs
+                parsed = parse_qs(text_body)
+                if parsed:
+                    data = {k: v[0] if len(v) == 1 else v for k, v in parsed.items()}
+            except Exception:
+                pass
+
+        if not isinstance(data, dict):
+            logger.warning(
+                f"SePay webhook body không phải JSON hợp lệ "
+                f"(content_type='{content_type}', body='{text_body[:300]}')"
+            )
+            return web.json_response(
+                {"status": "invalid_json", "message": "Payload không phải JSON"},
+                status=400,
+            )
         logger.info(
             f"Nhận SePay webhook: id={data.get('id')} type={data.get('transferType')} "
             f"amount={data.get('transferAmount')} content={data.get('content')!r}"
@@ -2499,6 +2535,8 @@ async def main():
         return web.Response(text="Shop Clone 5.3 Bot is running!", status=200)
 
     web_app.router.add_get("/", healthcheck)
+    web_app.router.add_get("/sepay-webhook", healthcheck)
+    web_app.router.add_get("/sepay-webhook/", healthcheck)
     web_app.router.add_post("/sepay-webhook", handle_sepay_webhook)
     web_app.router.add_post("/sepay-webhook/", handle_sepay_webhook)
 
