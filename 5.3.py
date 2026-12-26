@@ -1347,9 +1347,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         admin_kb = InlineKeyboardMarkup(
             [
                 [
+                    InlineKeyboardButton("📤 Gửi file trả đơn", callback_data=f"reg_deliver|{reg_id}"),
+                ],
+                [
                     InlineKeyboardButton("✅ Hoàn thành", callback_data=f"reg_done|{reg_id}"),
                     InlineKeyboardButton("❌ Huỷ & Hoàn tiền", callback_data=f"reg_cancel|{reg_id}"),
-                ]
+                ],
             ]
         )
         for admin_id in ADMIN_IDS:
@@ -1362,6 +1365,48 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             except Exception as e:
                 logger.warning(f"Không gửi được thông báo đơn reg #{reg_id} cho admin {admin_id}: {e}")
+
+    elif data.startswith("reg_deliver|"):
+        if user_id not in ADMIN_IDS:
+            return
+        reg_id = int(data.split("|", 1)[1])
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM reg_orders WHERE id = ?", (reg_id,)).fetchone()
+        if not row:
+            await query.answer("Không tìm thấy đơn này!", show_alert=True)
+            return
+        if row["status"] != "PENDING":
+            await query.answer(f"Đơn #{reg_id} đã được xử lý ({row['status']}).", show_alert=True)
+            return
+
+        context.user_data["delivering_reg_id"] = reg_id
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=(
+                f"📤 <b>TRẢ ĐƠN REG FB THUÊ #{reg_id}</b>\n\n"
+                f"<blockquote>"
+                f"📦 <b>Số lượng:</b> {row['qty']} acc\n"
+                f"👤 <b>Khách:</b> {html.escape(row['full_name'] or 'Người dùng')} (<code>{row['user_id']}</code>)"
+                f"</blockquote>\n\n"
+                f"👉 <i>Hãy gửi file <b>.txt</b> (hoặc file tài liệu bất kỳ) chứa list acc vào đây.\n"
+                f"Bot sẽ tự chuyển thẳng file đó cho khách và đánh dấu <b>Hoàn thành</b>!</i>"
+            ),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Huỷ trả đơn", callback_data="reg_deliver_cancel")]]
+            ),
+        )
+
+    elif data == "reg_deliver_cancel":
+        if user_id not in ADMIN_IDS:
+            return
+        context.user_data.pop("delivering_reg_id", None)
+        await safe_edit_or_send(
+            update,
+            context,
+            "Đã huỷ chế độ gửi file trả đơn.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Trang chủ", callback_data="home")]]),
+        )
 
     elif data.startswith("reg_done|"):
         if user_id not in ADMIN_IDS:
@@ -1525,6 +1570,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• <code>/duyet [mã_bill] [số_tiền]</code> — Duyệt bill tay\n"
             f"• <code>/tru [user_id] [số_tiền]</code> — Trừ tiền user\n"
             f"• <code>/daban</code> — Xem lại 15 acc đã bán gần nhất\n"
+            f"• <code>/trareg [mã_đơn]</code> — Gửi file trả đơn Reg FB cho khách\n"
             f"• <i>Hoặc gửi thẳng file <code>.txt</code> vào chat để nhập kho (khỏi sửa GitHub)</i>"
         )
         await safe_edit_or_send(
@@ -2027,11 +2073,76 @@ async def admin_subtract_money(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Cho phép Admin gửi thẳng file .txt vào chat Telegram để nhập kho (không cần redeploy GitHub)."""
+    """
+    - Nếu Admin đang chọn trả đơn Reg FB thuê -> chuyển thẳng file đó cho khách & chốt DONE.
+    - Nếu không -> nhập kho tự động từ file .txt (tự bỏ qua acc trùng / đã bán).
+    """
     if update.effective_user.id not in ADMIN_IDS:
         return
-    doc = update.effective_message.document if update.effective_message else None
-    if not doc or not (doc.file_name or "").lower().endswith(".txt"):
+    msg = update.effective_message
+    doc = msg.document if msg else None
+    if not doc:
+        return
+
+    deliver_reg_id = context.user_data.get("delivering_reg_id")
+    if deliver_reg_id:
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT * FROM reg_orders WHERE id = ?", (deliver_reg_id,)
+            ).fetchone()
+            if not row:
+                context.user_data.pop("delivering_reg_id", None)
+                await msg.reply_text(f"❌ Không tìm thấy đơn Reg FB #{deliver_reg_id}.")
+                return
+            if row["status"] != "PENDING":
+                context.user_data.pop("delivering_reg_id", None)
+                await msg.reply_text(
+                    f"⚠️ Đơn #{deliver_reg_id} đã được xử lý trước đó ({row['status']})."
+                )
+                return
+
+        target_uid = int(row["user_id"])
+        customer_caption = (
+            f"🎉 <b>ĐƠN REG FB THUÊ #{deliver_reg_id} ĐÃ HOÀN THÀNH!</b>\n\n"
+            f"<blockquote>"
+            f"📦 <b>Số lượng:</b> {row['qty']} acc\n"
+            f"📌 <b>Trạng thái:</b> ✅ Hoàn thành"
+            f"</blockquote>\n\n"
+            f"<i>Tài khoản đã được gửi kèm trong tệp phía trên.\n"
+            f"Cần hỗ trợ / bảo hành liên hệ {html.escape(SUPPORT_ADMIN)} (Zalo <code>{SUPPORT_ZALO}</code>).</i>"
+        )
+        try:
+            await context.bot.send_document(
+                chat_id=target_uid,
+                document=doc.file_id,
+                caption=customer_caption,
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            logger.error(f"Lỗi gửi file trả đơn reg #{deliver_reg_id} cho {target_uid}: {e}")
+            await msg.reply_text(
+                f"❌ Không gửi được file cho khách <code>{target_uid}</code>: <code>{html.escape(str(e))}</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE reg_orders SET status = 'DONE' WHERE id = ?", (deliver_reg_id,)
+            )
+        context.user_data.pop("delivering_reg_id", None)
+
+        await msg.reply_text(
+            f"✅ <b>ĐÃ TRẢ ĐƠN REG FB #{deliver_reg_id}!</b>\n"
+            f"📄 Tệp: <code>{html.escape(doc.file_name or 'file')}</code>\n"
+            f"👤 Khách: {html.escape(row['full_name'] or 'Người dùng')} (<code>{target_uid}</code>)\n"
+            f"📦 Số lượng: <b>{row['qty']} acc</b>\n"
+            f"📌 Trạng thái: <b>✅ Đã hoàn thành</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    if not (doc.file_name or "").lower().endswith(".txt"):
         return
 
     try:
@@ -2122,6 +2233,40 @@ async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE
                 ],
                 [InlineKeyboardButton("❌ Huỷ", callback_data="reg_cancel_input")],
             ]
+        ),
+    )
+
+
+async def admin_deliver_reg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if not context.args:
+        await update.message.reply_text(
+            "❌ Sai cú pháp! Dùng: <code>/trareg [mã_đơn]</code>", parse_mode="HTML"
+        )
+        return
+    try:
+        reg_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("❌ Mã đơn phải là số!")
+        return
+
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM reg_orders WHERE id = ?", (reg_id,)).fetchone()
+    if not row:
+        await update.message.reply_text(f"❌ Không tìm thấy đơn Reg FB #{reg_id}.")
+        return
+    if row["status"] != "PENDING":
+        await update.message.reply_text(f"⚠️ Đơn #{reg_id} đã được xử lý ({row['status']}).")
+        return
+
+    context.user_data["delivering_reg_id"] = reg_id
+    await update.message.reply_text(
+        f"📤 Đã chọn trả đơn <b>#{reg_id}</b> ({row['qty']} acc — khách <code>{row['user_id']}</code>).\n"
+        f"<i>Hãy gửi file <b>.txt</b> (hoặc file bất kỳ) vào đây để bot giao thẳng cho khách!</i>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("❌ Huỷ trả đơn", callback_data="reg_deliver_cancel")]]
         ),
     )
 
@@ -2273,13 +2418,14 @@ async def main():
     app.add_handler(CommandHandler("setgia", admin_set_price))
     app.add_handler(CommandHandler("cong", admin_add_money))
     app.add_handler(CommandHandler("tru", admin_subtract_money))
-    app.add_handler(MessageHandler(filters.Document.FileExtension("txt"), handle_txt_import))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_txt_import))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_reg_qty_text))
     app.add_handler(CommandHandler("loctrung", admin_dedupe_accounts))
     app.add_handler(CommandHandler("xemkho", admin_list_stock_ids))
     app.add_handler(CommandHandler("xoaacc", admin_delete_account))
     app.add_handler(CommandHandler("duyet", admin_approve_bill))
     app.add_handler(CommandHandler("daban", admin_sold_accounts))
+    app.add_handler(CommandHandler("trareg", admin_deliver_reg_cmd))
     app.add_handler(MessageHandler(filters.PHOTO, handle_bill_photo))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_error_handler(error_handler)
