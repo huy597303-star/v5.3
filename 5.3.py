@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from urllib.parse import quote
 import aiohttp
 from aiohttp import web
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.request import HTTPXRequest
 from telegram.ext import (
@@ -34,7 +34,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # ----------------- CẤU HÌNH HỆ THỐNG ----------------- #
 # Khuyến nghị đặt biến môi trường khi deploy thực tế để bảo mật token
-TOKEN = os.getenv("BOT_TOKEN", "9124643930:AAGwIcWlz6DYBQXotvKC6RuiXncQH5vrjl0")
+TOKEN = os.getenv("BOT_TOKEN", "9251863262:AAHAZrXNxanHtTM1s0k4GWZfa7stZH93AQY")
 ADMIN_IDS = [8913526767]
 SEPAY_API_TOKEN = os.getenv(
     "SEPAY_API_TOKEN",
@@ -52,16 +52,30 @@ REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
 REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
 
 # Thông tin ngân hàng & VietQR
-BANK_CODE = "TPB"  # Mã ngân hàng VietQR (TPBank)
-BANK_BIN = "970423"  # Mã BIN chính thức của TPBank
-BANK_DISPLAY_NAME = "TPBANK"
-BANK_ACCOUNT_NO = "83862042009"
-BANK_ACCOUNT_NAME = "PHAM VAN TUNG"
-BANK_CODE = "TCB"
-BANK_BIN = "970407"
-BANK_DISPLAY_NAME = "TECHCOMBANK"
-BANK_ACCOUNT_NO = "9096123456789"
-BANK_ACCOUNT_NAME = "PHAM VAN TUNG"
+# Danh sách ngân hàng hiển thị đồng thời 2 mã QR (TPBank + Techcombank)
+BANK_ACCOUNTS = [
+    {
+        "code": "TPB",
+        "bin": "970423",
+        "display_name": "TPBANK",
+        "account_no": "83862042009",
+        "account_name": "PHAM VAN TUNG",
+    },
+    {
+        "code": "TCB",
+        "bin": "970407",
+        "display_name": "TECHCOMBANK",
+        "account_no": "9096123456789",
+        "account_name": "PHAM VAN TUNG",
+    },
+]
+
+# Giữ biến chính tương thích ngược
+BANK_CODE = BANK_ACCOUNTS[0]["code"]
+BANK_BIN = BANK_ACCOUNTS[0]["bin"]
+BANK_DISPLAY_NAME = BANK_ACCOUNTS[0]["display_name"]
+BANK_ACCOUNT_NO = BANK_ACCOUNTS[0]["account_no"]
+BANK_ACCOUNT_NAME = BANK_ACCOUNTS[0]["account_name"]
 
 # Thông tin hỗ trợ (đồng bộ toàn hệ thống)
 SUPPORT_ADMIN = "@tqclone"
@@ -446,16 +460,23 @@ def build_recharge_view(user_id: int, amount: int = 0):
         if amount > 0
         else "💵 <b>Số tiền:</b> <i>Tuỳ ý (chọn mức bên dưới để gắn sẵn vào QR)</i>\n"
     )
+    bank_blocks = []
+    for idx, b in enumerate(BANK_ACCOUNTS, start=1):
+        bank_blocks.append(
+            f"<b>{idx}. {html.escape(b['display_name'])}</b>\n"
+            f"   💳 STK: <code>{b['account_no']}</code>\n"
+            f"   👤 Chủ TK: {html.escape(b['account_name'])}"
+        )
+    banks_text = "\n\n".join(bank_blocks)
+
     caption = (
-        f"💰 <b>THÔNG TIN CHUYỂN KHOẢN</b>\n\n"
+        f"💰 <b>THÔNG TIN CHUYỂN KHOẢN ({len(BANK_ACCOUNTS)} NGÂN HÀNG)</b>\n\n"
         f"<blockquote>"
-        f"🏦 <b>Ngân hàng:</b> {BANK_DISPLAY_NAME}\n"
-        f"💳 <b>Số tài khoản:</b> <code>{BANK_ACCOUNT_NO}</code>\n"
-        f"👤 <b>Chủ tài khoản:</b> {html.escape(BANK_ACCOUNT_NAME)}\n"
+        f"{banks_text}\n\n"
         f"{amount_line}"
         f"📝 <b>Nội dung (bắt buộc):</b> <code>{memo}</code>"
         f"</blockquote>\n\n"
-        f"⚡ <i>Quét mã VietQR phía trên hoặc chạm vào số TK / nội dung để sao chép.\n"
+        f"⚡ <i>Quét 1 trong {len(BANK_ACCOUNTS)} mã VietQR phía trên hoặc chạm vào STK / nội dung để sao chép.\n"
         f"Hệ thống cộng tiền tự động 24/7 sau 5–30 giây.</i>"
     )
     keyboard = [
@@ -530,16 +551,20 @@ def _detect_img_ext(data: bytes) -> Optional[str]:
     return None
 
 
-async def fetch_qr_candidates(user_id: int, amount: int) -> list:
-    """Tải lần lượt các nguồn ảnh QR chuẩn PNG/JPEG để gửi sang Telegram."""
+async def fetch_qr_candidates(user_id: int, amount: int, bank: Optional[dict] = None) -> list:
+    """Tải lần lượt các nguồn ảnh QR chuẩn PNG/JPEG cho từng ngân hàng."""
+    b = bank or BANK_ACCOUNTS[0]
+    b_code = b["code"]
+    bank_bin = b["bin"]
+    acc_no = b["account_no"]
+    acc_name = b["account_name"]
     memo = f"NAP{user_id}"
-    bank_bin = BANK_BIN  # 970423 = TPBank
     amt_param = f"&amount={amount}" if amount > 0 else ""
 
-    emv_payload = build_vietqr_payload(bank_bin, BANK_ACCOUNT_NO, amount, memo)
+    emv_payload = build_vietqr_payload(bank_bin, acc_no, amount, memo)
     urls = [
-        ("vietqr_code", f"https://img.vietqr.io/image/{BANK_CODE}-{BANK_ACCOUNT_NO}-compact2.png?addInfo={quote(memo)}&accountName={quote(BANK_ACCOUNT_NAME)}{amt_param}"),
-        ("vietqr_bin", f"https://img.vietqr.io/image/{bank_bin}-{BANK_ACCOUNT_NO}-compact2.png?addInfo={quote(memo)}&accountName={quote(BANK_ACCOUNT_NAME)}{amt_param}"),
+        (f"{b_code}_vietqr", f"https://img.vietqr.io/image/{b_code}-{acc_no}-compact2.png?addInfo={quote(memo)}&accountName={quote(acc_name)}{amt_param}"),
+        (f"{b_code}_bin", f"https://img.vietqr.io/image/{bank_bin}-{acc_no}-compact2.png?addInfo={quote(memo)}&accountName={quote(acc_name)}{amt_param}"),
         ("qrserver_emv", f"https://api.qrserver.com/v1/create-qr-code/?format=png&size=500x500&margin=20&data={quote(emv_payload)}"),
         ("quickchart_emv", f"https://quickchart.io/qr?format=png&size=500&margin=2&text={quote(emv_payload)}"),
     ]
@@ -941,24 +966,51 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-        candidates = await fetch_qr_candidates(user_id, amount)
-        sent = False
-        for label, ext, qr_bytes in candidates:
-            try:
+        media_group = []
+        for idx, bank in enumerate(BANK_ACCOUNTS):
+            cands = await fetch_qr_candidates(user_id, amount, bank)
+            if cands:
+                label, ext, qr_bytes = cands[0]
                 photo_file = io.BytesIO(qr_bytes)
-                photo_file.name = f"vietqr_{user_id}_{amount}.{ext}"
+                photo_file.name = f"vietqr_{bank['code']}_{user_id}_{amount}.{ext}"
+                img_caption = (
+                    f"🏦 {bank['display_name']} — <code>{bank['account_no']}</code> "
+                    f"({html.escape(bank['account_name'])})"
+                )
+                media_group.append(
+                    InputMediaPhoto(
+                        media=photo_file,
+                        caption=img_caption,
+                        parse_mode="HTML",
+                    )
+                )
+
+        sent = False
+        if len(media_group) >= 2:
+            try:
+                await context.bot.send_media_group(chat_id=user_id, media=media_group)
+                await context.bot.send_message(
+                    chat_id=user_id,
+                    text=caption,
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                )
+                sent = True
+            except Exception as e:
+                logger.error(f"Lỗi send_media_group (2 QR): {e}")
+
+        if not sent and len(media_group) == 1:
+            try:
                 await context.bot.send_photo(
                     chat_id=user_id,
-                    photo=photo_file,
+                    photo=media_group[0].media,
                     caption=caption,
                     parse_mode="HTML",
                     reply_markup=markup,
                 )
-                logger.info(f"Đã gửi ảnh QR [{label}] thành công!")
                 sent = True
-                break
             except Exception as e:
-                logger.error(f"Telegram từ chối ảnh QR [{label}]: {e}")
+                logger.error(f"Lỗi send_photo fallback (1 QR): {e}")
 
         if sent:
             if query.message:
@@ -1227,9 +1279,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📦 <b>Số lượng tối thiểu:</b> <b>{REG_FB_MIN_QTY} acc</b> ({fmt_vnd(min_total)})\n"
             f"💰 <b>Số dư hiện tại:</b> <b>{fmt_vnd(balance)}</b>"
             f"</blockquote>\n\n"
-            f"Bạn cần nhập số lượng >5 dưới 5 bot không hỗ trợ tạo và sử lý đơn cho bạn.\n\n"
-            f"Đảm bảo thời gian nhận acc và hoàn trả đơn trong vòng 48 tiếng kể từ lúc tạo đơn thành côn, đơn sau khi hoàn thành bot sẽ gửi cho bạn. tốc độ nhanh hay chậm tùy thuộc và số lượng đơn chờ xử lý nếu lâu hơn dự kiến hãy inbox cho admin ở phần hỗ trợ.\n\n"
-            f"CẢM ƠN QUÝ KHÁCH HÀNG ĐÃ TIN TƯỞNG VÀ ỦNG HỘ SHOP, KÍNH CHÚC QUÝ KHÁCH CÓ MỘT NGÀY VUI VẺ.❤️❤️😘😘\n\n"
+            f"👉 <i>Vui lòng nhập số lượng acc bạn muốn thuê (ví dụ: <code>5</code>, <code>20</code>, <code>50</code>):</i>"
         )
         await safe_edit_or_send(
             update,
