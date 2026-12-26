@@ -2390,32 +2390,33 @@ async def handle_sepay_webhook(request: web.Request):
                 )
                 return web.json_response({"status": "unauthorized"}, status=401)
 
-        raw_body = await request.read()
-        content_type = request.headers.get("Content-Type", "")
-        text_body = raw_body.decode("utf-8-sig", errors="replace").strip()
-
-        if not text_body:
-            logger.warning(
-                f"SePay webhook gửi body RỖNG (method={request.method}, "
-                f"url={request.url}, content_type='{content_type}')"
-            )
-            return web.json_response(
-                {"status": "empty_body", "message": "Body rỗng - kiểm tra URL https:// và Content-Type application/json trên SePay"},
-                status=200,
-            )
-
+        content_type = request.headers.get("Content-Type", "").lower()
         data = None
-        try:
-            data = json.loads(text_body)
-        except json.JSONDecodeError:
-            # Hỗ trợ dự phòng nếu SePay gửi form-urlencoded
+
+        if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+            form = await request.post()
+            data = {k: str(v) for k, v in form.items()}
+        else:
+            raw_body = await request.read()
+            text_body = raw_body.decode("utf-8-sig", errors="replace").strip()
+
+            if not text_body:
+                logger.warning(
+                    f"SePay webhook gửi body RỖNG (method={request.method}, "
+                    f"url={request.url}, content_type='{content_type}')"
+                )
+                return web.json_response(
+                    {"status": "empty_body", "message": "Body rỗng - kiểm tra URL https:// và Content-Type application/json trên SePay"},
+                    status=200,
+                )
+
             try:
+                data = json.loads(text_body)
+            except json.JSONDecodeError:
                 from urllib.parse import parse_qs
                 parsed = parse_qs(text_body)
                 if parsed:
                     data = {k: v[0] if len(v) == 1 else v for k, v in parsed.items()}
-            except Exception:
-                pass
 
         if not isinstance(data, dict):
             logger.warning(
