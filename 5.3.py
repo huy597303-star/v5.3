@@ -1223,6 +1223,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"💰 <b>Số dư hiện tại:</b> <b>{fmt_vnd(balance)}</b>"
             f"</blockquote>\n\n"
             f"👉 <i>Vui lòng nhập số lượng acc bạn muốn thuê (ví dụ: <code>20</code>, <code>50</code>, <code>100</code>):</i>"
+            f"Đảm bảo thời gian nhận acc và hoàn trả đơn trong vòng 48 tiếng kể từ lúc tạo đơn thành côn, đơn sau khi hoàn thành bot sẽ gửi cho bạn. tốc độ nhanh hay chậm tùy thuộc và số lượng đơn chờ xử lý nếu lâu hơn dự kiến hãy inbox cho admin ở phần hỗ trợ.\n\n"
         )
         await safe_edit_or_send(
             update,
