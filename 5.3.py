@@ -603,9 +603,20 @@ async def fetch_qr_candidates(user_id: int, amount: int, bank: Optional[dict] = 
 
 
 # ----------------- TELEGRAM BOT HANDLERS ----------------- #
+async def clear_qr_messages(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+    """Xoá các ảnh mã QR cũ (media group) để màn hình chat luôn gọn gàng."""
+    qr_ids = context.user_data.pop("qr_msg_ids", [])
+    for mid in qr_ids:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=mid)
+        except Exception:
+            pass
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     ensure_user(user.id, user.full_name)
+    await clear_qr_messages(context, user.id)
     await update.message.reply_text(
         home_text(user.first_name, user.id),
         parse_mode="HTML",
@@ -626,6 +637,22 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer()
         except Exception as e:
             logger.warning(f"Lỗi query.answer(): {e}")
+
+    if data in (
+        "home",
+        "buy_menu",
+        "stock",
+        "me",
+        "history_orders",
+        "history_tx",
+        "support",
+        "reg_fb",
+        "admin_panel",
+        "send_bill",
+        "cancel_bill",
+        "recharge",
+    ) or data.startswith("qr_amt|"):
+        await clear_qr_messages(context, user_id)
 
     if data == "home":
         ensure_user(user_id, user.full_name)
@@ -989,7 +1016,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sent = False
         if len(media_group) >= 2:
             try:
-                await context.bot.send_media_group(chat_id=user_id, media=media_group)
+                sent_msgs = await context.bot.send_media_group(chat_id=user_id, media=media_group)
+                context.user_data["qr_msg_ids"] = [m.message_id for m in sent_msgs]
                 await context.bot.send_message(
                     chat_id=user_id,
                     text=caption,
