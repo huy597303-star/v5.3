@@ -49,7 +49,7 @@ DB_PATH = os.getenv(
 )
 DEFAULT_PRICE = 7000
 REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
-REG_FB_MIN_QTY = 20  # Số lượng tối thiểu mỗi đơn reg FB thuê
+REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
 
 # Thông tin ngân hàng & VietQR
 BANK_CODE = "TPB"  # Mã ngân hàng VietQR (TPBank)
