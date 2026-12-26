@@ -36,7 +36,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 # ----------------- CẤU HÌNH HỆ THỐNG ----------------- #
 # Khuyến nghị đặt biến môi trường khi deploy thực tế để bảo mật token
 TOKEN = os.getenv("BOT_TOKEN", "9124643930:AAGwIcWlz6DYBQXotvKC6RuiXncQH5vrjl0")
-ADMIN_IDS = [8913526767]
+ADMIN_IDS = [8913526767, 8945687632]
 SEPAY_API_TOKEN = os.getenv(
     "SEPAY_API_TOKEN",
     "9OAOWJ7EPNEIWSUMZ93V0OACREYI8U3JTFWS1LG7WVSK4DSCUCFZIX6XHFQNBE18",
@@ -48,7 +48,7 @@ DB_PATH = os.getenv(
     "DB_PATH",
     "/data/bot_store.db" if os.path.isdir("/data") else "bot_store.db",
 )
-DEFAULT_PRICE = 7000
+DEFAULT_PRICE = 1500
 REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
 REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
 
@@ -1675,6 +1675,7 @@ def import_accounts_from_text(text_content: str) -> tuple:
     """Nhập tài khoản từ văn bản, tự động bỏ qua mọi acc đã tồn tại (đang bán HOẶC đã bán)."""
     added = 0
     skipped = 0
+    added_by_product = {}
     with get_db() as conn:
         cursor = conn.cursor()
         existing = {
@@ -1702,7 +1703,60 @@ def import_accounts_from_text(text_content: str) -> tuple:
             )
             existing.add(key)
             added += 1
-    return added, skipped
+            added_by_product[p_name] = added_by_product.get(p_name, 0) + 1
+    return added, skipped, added_by_product
+
+
+async def broadcast_restock(bot, added_by_product: dict, exclude_ids=None) -> tuple:
+    """Tự động gửi thông báo cho tất cả user khi shop vừa lên hàng mới."""
+    if not added_by_product:
+        return 0, 0
+
+    exclude = set(exclude_ids or [])
+    with get_db() as conn:
+        user_ids = [
+            int(r["user_id"])
+            for r in conn.execute("SELECT user_id FROM users").fetchall()
+            if int(r["user_id"]) not in exclude
+        ]
+
+    if not user_ids:
+        return 0, 0
+
+    lines = ["🔥 <b>SHOP VỪA LÊN HÀNG MỚI!</b>\n", "<blockquote>"]
+    for name, qty in added_by_product.items():
+        price = get_product_price(name)
+        lines.append(
+            f"• <b>{html.escape(name)}</b>\n"
+            f"   └ Thêm: <b>+{qty} acc</b>  •  Giá: <b>{fmt_vnd(price)}</b>"
+        )
+    lines.append("</blockquote>\n")
+    lines.append("⚡ <i>Số lượng có hạn — bấm nút bên dưới để mua ngay!</i>")
+    msg_text = "\n".join(lines)
+
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🛒 Mua ngay", callback_data="buy_menu"),
+                InlineKeyboardButton("📦 Kho hàng", callback_data="stock"),
+            ]
+        ]
+    )
+
+    sent_ok = 0
+    for uid in user_ids:
+        try:
+            await bot.send_message(
+                chat_id=uid,
+                text=msg_text,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+            sent_ok += 1
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)  # Tránh giới hạn tốc độ gửi tin của Telegram
+    return sent_ok, len(user_ids)
 
 
 async def admin_import_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1712,11 +1766,17 @@ async def admin_import_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
         with open("danhsach.txt", "r", encoding="utf-8") as f:
             text_content = f.read()
 
-        added, skipped = import_accounts_from_text(text_content)
+        added, skipped, added_by_product = import_accounts_from_text(text_content)
+        notify_line = ""
+        if added > 0:
+            sent_ok, total_u = await broadcast_restock(
+                context.bot, added_by_product, exclude_ids=ADMIN_IDS
+            )
+            notify_line = f"\n📣 Đã báo hàng mới tới: <b>{sent_ok}/{total_u}</b> khách"
         await update.message.reply_text(
             f"✅ <b>Import từ <code>danhsach.txt</code> hoàn tất!</b>\n"
             f"➕ Đã thêm mới: <b>{added}</b> tài khoản\n"
-            f"⏭ Tự bỏ qua (trùng / đã bán): <b>{skipped}</b>",
+            f"⏭ Tự bỏ qua (trùng / đã bán): <b>{skipped}</b>{notify_line}",
             parse_mode="HTML",
         )
     except FileNotFoundError:
@@ -1750,10 +1810,14 @@ async def admin_add_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
             (product_name, account_info),
         )
 
+    sent_ok, total_u = await broadcast_restock(
+        context.bot, {product_name: 1}, exclude_ids=ADMIN_IDS
+    )
     await update.message.reply_text(
         f"✅ <b>Thêm tài khoản thành công!</b>\n\n"
         f"📌 <b>Sản phẩm:</b> {html.escape(product_name)}\n"
-        f"📋 <b>Thông tin:</b> <code>{html.escape(account_info)}</code>",
+        f"📋 <b>Thông tin:</b> <code>{html.escape(account_info)}</code>\n"
+        f"📣 Đã báo hàng mới tới: <b>{sent_ok}/{total_u}</b> khách",
         parse_mode="HTML",
     )
 
@@ -2231,11 +2295,17 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
         raw_bytes = await tg_file.download_as_bytearray()
         text_content = raw_bytes.decode("utf-8", errors="ignore")
 
-        added, skipped = import_accounts_from_text(text_content)
+        added, skipped, added_by_product = import_accounts_from_text(text_content)
+        notify_line = ""
+        if added > 0:
+            sent_ok, total_u = await broadcast_restock(
+                context.bot, added_by_product, exclude_ids=ADMIN_IDS
+            )
+            notify_line = f"\n📣 Đã báo hàng mới tới: <b>{sent_ok}/{total_u}</b> khách"
         await update.effective_message.reply_text(
             f"✅ <b>Nhập kho từ file <code>{html.escape(doc.file_name or 'list.txt')}</code> hoàn tất!</b>\n"
             f"➕ Đã thêm mới: <b>{added}</b> tài khoản\n"
-            f"⏭ Tự bỏ qua (trùng / đã bán): <b>{skipped}</b>",
+            f"⏭ Tự bỏ qua (trùng / đã bán): <b>{skipped}</b>{notify_line}",
             parse_mode="HTML",
         )
     except Exception as e:
