@@ -34,7 +34,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # ----------------- CẤU HÌNH HỆ THỐNG ----------------- #
 # Khuyến nghị đặt biến môi trường khi deploy thực tế để bảo mật token
-TOKEN = os.getenv("BOT_TOKEN", "9251863262:AAHAZrXNxanHtTM1s0k4GWZfa7stZH93AQY")
+TOKEN = os.getenv("BOT_TOKEN", "9124643930:AAGwIcWlz6DYBQXotvKC6RuiXncQH5vrjl0")
 ADMIN_IDS = [8913526767]
 SEPAY_API_TOKEN = os.getenv(
     "SEPAY_API_TOKEN",
@@ -1279,7 +1279,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📦 <b>Số lượng tối thiểu:</b> <b>{REG_FB_MIN_QTY} acc</b> ({fmt_vnd(min_total)})\n"
             f"💰 <b>Số dư hiện tại:</b> <b>{fmt_vnd(balance)}</b>"
             f"</blockquote>\n\n"
-            f"👉 <i>Vui lòng nhập số lượng acc bạn muốn thuê (ví dụ: <code>5</code>, <code>20</code>, <code>50</code>):</i>"
+            f"Bạn vui lòng nhập số lượng >5 dưới 5 bot không hỗ trợ đi đơn cho bạn.\n\n"
+            f"thời gian chờ có thể kéo dài từ 24-48 tiếng kể từ khi tạo đơn thành công, do số lượng đơn nhiều thời gian chờ có thể hơi lâu, nếu có vượt quá thời gian quy định thì hãy liên hệ admin ở phần hỗ trợ của bot \n\n"
+            f"KÍNH CHÚC QUÝ KHÁCH MỘT NGÀY TỐT LÀNH VÀ ÀNH PHÚC. TRÂN TRỌNG CẢM ƠN!🥰🥰❤️❤️\n\n"
         )
         await safe_edit_or_send(
             update,
