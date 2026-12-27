@@ -48,7 +48,7 @@ DB_PATH = os.getenv(
     "DB_PATH",
     "/data/bot_store.db" if os.path.isdir("/data") else "bot_store.db",
 )
-DEFAULT_PRICE = 1000
+DEFAULT_PRICE = 7000
 REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
 REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
 
@@ -202,6 +202,7 @@ def init_db():
                 discount_value INTEGER NOT NULL,
                 max_uses INTEGER DEFAULT 0,
                 used_count INTEGER DEFAULT 0,
+                min_order INTEGER DEFAULT 5000,
                 active INTEGER DEFAULT 1,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -226,6 +227,10 @@ def init_db():
             cursor.execute("ALTER TABLE users ADD COLUMN full_name TEXT DEFAULT ''")
         if "created_at" not in user_cols:
             cursor.execute("ALTER TABLE users ADD COLUMN created_at TIMESTAMP")
+
+        voucher_cols = {r["name"] for r in cursor.execute("PRAGMA table_info(vouchers)")}
+        if "min_order" not in voucher_cols:
+            cursor.execute("ALTER TABLE vouchers ADD COLUMN min_order INTEGER DEFAULT 5000")
 
         acc_cols = {r["name"] for r in cursor.execute("PRAGMA table_info(accounts)")}
         if "buyer_id" not in acc_cols:
@@ -399,8 +404,17 @@ def calc_voucher_discount(price: int, v_row) -> tuple:
     return discount, max(price - discount, 0)
 
 
-def validate_voucher_for_user(conn, code: str, user_id: int) -> tuple:
-    """Kiểm tra mã giảm giá hợp lệ cho user. Trả về (row, error_msg)."""
+def parse_vnd_input(raw: str) -> int:
+    """Chuyển '5k', '5.000', '5000' -> số nguyên VNĐ."""
+    s = (raw or "").strip().lower().replace(",", ".")
+    if s.endswith("k"):
+        return max(0, int(float(s[:-1]) * 1000))
+    digits = re.sub(r"[^\d]", "", s)
+    return max(0, int(digits)) if digits else 0
+
+
+def validate_voucher_for_user(conn, code: str, user_id: int, order_price: int = 0) -> tuple:
+    """Kiểm tra mã giảm giá hợp lệ cho user và giá trị đơn hàng tối thiểu. Trả về (row, error_msg)."""
     norm = (code or "").strip().upper()
     if not norm:
         return None, "Mã giảm giá trống."
@@ -413,6 +427,12 @@ def validate_voucher_for_user(conn, code: str, user_id: int) -> tuple:
     used_count = int(row["used_count"])
     if max_uses > 0 and used_count >= max_uses:
         return None, f"Mã <code>{html.escape(norm)}</code> đã hết lượt sử dụng ({used_count}/{max_uses})."
+    min_order = int(row["min_order"]) if "min_order" in row.keys() and row["min_order"] is not None else 0
+    if order_price > 0 and min_order > 0 and order_price < min_order:
+        return None, (
+            f"Mã <code>{html.escape(norm)}</code> chỉ áp dụng cho đơn từ "
+            f"<b>{fmt_vnd(min_order)}</b> trở lên (đơn hiện tại: <b>{fmt_vnd(order_price)}</b>)."
+        )
     used_by_user = conn.execute(
         "SELECT 1 FROM voucher_uses WHERE code = ? AND user_id = ?", (norm, user_id)
     ).fetchone()
@@ -446,15 +466,15 @@ async def show_buy_confirm(
             "SELECT COUNT(*) AS c FROM accounts WHERE LOWER(TRIM(product_name)) = LOWER(TRIM(?)) AND status = 'AVAILABLE'",
             (product_name,),
         ).fetchone()["c"]
-        applied_code = context.user_data.get("applied_voucher")
-        v_row = None
-        if applied_code:
-            v_row, v_err = validate_voucher_for_user(conn, applied_code, user_id)
-            if v_err:
-                context.user_data.pop("applied_voucher", None)
-                applied_code = None
-
     price = get_product_price(product_name)
+    applied_code = context.user_data.get("applied_voucher")
+    v_row = None
+    if applied_code:
+        with get_db() as conn:
+            v_row, v_err = validate_voucher_for_user(conn, applied_code, user_id, order_price=price)
+        if v_err:
+            context.user_data.pop("applied_voucher", None)
+            applied_code = None
     discount, final_price = calc_voucher_discount(price, v_row)
     balance = get_user_balance(user_id)
     safe_name = html.escape(product_name)
@@ -954,7 +974,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             discount = 0
             final_price = price
             if applied_code:
-                v_row, v_err = validate_voucher_for_user(conn, applied_code, user_id)
+                v_row, v_err = validate_voucher_for_user(conn, applied_code, user_id, order_price=price)
                 if v_err:
                     context.user_data.pop("applied_voucher", None)
                     applied_code = None
@@ -1792,7 +1812,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• <code>/daban</code> — Xem lại 15 acc đã bán gần nhất\n"
             f"• <code>/trareg [mã_đơn]</code> — Gửi file trả đơn Reg FB cho khách\n"
             f"• <code>/tb [nội_dung]</code> — Gửi thông báo chủ động tới toàn bộ khách\n"
-            f"• <code>/taoma CODE | GIẢM | LƯỢT</code> — Tạo mã giảm giá (tiền hoặc %)\n"
+            f"• <code>/taoma CODE | GIẢM | LƯỢT | ĐTT</code> — Tạo mã giảm (ĐTT mặc định 5k)\n"
             f"• <code>/dsvoucher</code> — Xem danh sách mã giảm giá\n"
             f"• <code>/xoama CODE</code> — Xoá mã giảm giá\n"
             f"• <i>Hoặc gửi thẳng file <code>.txt</code> vào chat để nhập kho (khỏi sửa GitHub)</i>"
@@ -2464,7 +2484,11 @@ async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE
         user = update.effective_user
         raw_code = (msg.text or "").strip().upper()
         with get_db() as conn:
-            v_row, err_msg = validate_voucher_for_user(conn, raw_code, user.id)
+            ref_row = conn.execute(
+                "SELECT product_name FROM accounts WHERE id = ?", (int(v_rep_id),)
+            ).fetchone()
+            o_price = get_product_price(ref_row["product_name"]) if ref_row else 0
+            v_row, err_msg = validate_voucher_for_user(conn, raw_code, user.id, order_price=o_price)
         if err_msg:
             await msg.reply_text(
                 f"❌ {err_msg}\n<i>Gửi lại mã khác hoặc bấm Huỷ.</i>",
@@ -2586,16 +2610,16 @@ async def admin_deliver_reg_cmd(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def admin_create_voucher(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Tạo hoặc cập nhật mã giảm giá: /taoma CODE | GIẢM (số tiền hoặc %) | LƯỢT (0 = không giới hạn)."""
+    """Tạo/cập nhật mã giảm giá: /taoma CODE | GIẢM | LƯỢT | ĐƠN_TỐI_THIỂU (mặc định 5.000đ)."""
     if update.effective_user.id not in ADMIN_IDS:
         return
     raw = " ".join(context.args).strip()
     if "|" not in raw:
         await update.message.reply_text(
             "❌ Sai cú pháp! Dùng:\n"
-            "• <code>/taoma GIAM2K | 2000 | 50</code> (giảm 2.000đ, tối đa 50 lượt)\n"
-            "• <code>/taoma SALE10 | 10% | 100</code> (giảm 10%, tối đa 100 lượt)\n"
-            "• <i>Bỏ qua số lượt = không giới hạn</i>",
+            "• <code>/taoma GIAM2K | 2000 | 50 | 5000</code>\n"
+            "• <code>/taoma SALE10 | 10% | 100 | 5k</code>\n"
+            "• <i>Bỏ qua đơn tối thiểu → mặc định <b>5.000đ</b> (ghi 0 để không giới hạn).</i>",
             parse_mode="HTML",
         )
         return
@@ -2612,34 +2636,40 @@ async def admin_create_voucher(update: Update, context: ContextTypes.DEFAULT_TYP
                 raise ValueError("Phần trăm giảm phải từ 1 đến 100%")
         else:
             d_type = "FIXED"
-            d_val = int(re.sub(r"[^\d]", "", disc_raw) or "0")
+            d_val = parse_vnd_input(disc_raw)
             if d_val <= 0:
                 raise ValueError("Số tiền giảm phải > 0")
         max_uses = 0
         if len(parts) >= 3 and parts[2]:
-            max_uses = max(0, int(re.sub(r"[^\d]", "", parts[2]) or "0"))
+            max_uses = parse_vnd_input(parts[2])
+        min_order = 5000  # Mặc định đơn tối thiểu 5.000đ
+        if len(parts) >= 4 and parts[3]:
+            min_order = parse_vnd_input(parts[3])
 
         with get_db() as conn:
             conn.execute(
                 """
-                INSERT INTO vouchers (code, discount_type, discount_value, max_uses, used_count, active)
-                VALUES (?, ?, ?, ?, 0, 1)
+                INSERT INTO vouchers (code, discount_type, discount_value, max_uses, used_count, min_order, active)
+                VALUES (?, ?, ?, ?, 0, ?, 1)
                 ON CONFLICT(code) DO UPDATE SET
                     discount_type = excluded.discount_type,
                     discount_value = excluded.discount_value,
                     max_uses = excluded.max_uses,
+                    min_order = excluded.min_order,
                     active = 1
                 """,
-                (code, d_type, d_val, max_uses),
+                (code, d_type, d_val, max_uses, min_order),
             )
         desc = f"{d_val}%" if d_type == "PERCENT" else fmt_vnd(d_val)
         limit_txt = f"{max_uses} lượt" if max_uses > 0 else "Không giới hạn"
+        min_txt = fmt_vnd(min_order) if min_order > 0 else "Không yêu cầu"
         await update.message.reply_text(
             f"✅ <b>Đã tạo/cập nhật mã giảm giá!</b>\n\n"
             f"🎟 Mã: <code>{html.escape(code)}</code>\n"
             f"💸 Mức giảm: <b>{desc}</b>\n"
             f"🔢 Giới hạn: <b>{limit_txt}</b>\n"
-            f"<i>Mỗi khách chỉ dùng được 1 lần / mã.</i>",
+            f"🛒 Đơn tối thiểu: <b>{min_txt}</b>\n"
+            f"<i>Mỗi khách chỉ dùng được 1 lần / mã. Hết lượt bot tự động khoá mã.</i>",
             parse_mode="HTML",
         )
     except Exception as e:
@@ -2660,7 +2690,9 @@ async def admin_list_vouchers(update: Update, context: ContextTypes.DEFAULT_TYPE
         max_u = int(r["max_uses"])
         used_txt = f"{r['used_count']}/{max_u}" if max_u > 0 else f"{r['used_count']}/∞"
         st = "✅" if int(r["active"]) else "⛔"
-        lines.append(f"{st} <code>{html.escape(r['code'])}</code> — Giảm <b>{desc}</b> ({used_txt})")
+        min_o = int(r["min_order"]) if "min_order" in r.keys() and r["min_order"] is not None else 0
+        min_o_txt = f" | ĐTT {fmt_vnd(min_o)}" if min_o > 0 else ""
+        lines.append(f"{st} <code>{html.escape(r['code'])}</code> — Giảm <b>{desc}</b> ({used_txt}{min_o_txt})")
     lines.append("\n<i>Dùng <code>/xoama MÃ</code> để xoá mã.</i>")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
