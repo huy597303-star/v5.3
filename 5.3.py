@@ -211,6 +211,15 @@ def init_db():
 
         cursor.execute(
             """
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+
+        cursor.execute(
+            """
             CREATE TABLE IF NOT EXISTS voucher_uses (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 code TEXT NOT NULL,
@@ -390,6 +399,28 @@ def fmt_vnd(amount: int) -> str:
     return f"{int(amount):,}đ".replace(",", ".")
 
 
+def get_setting(key: str, default: str = "") -> str:
+    with get_db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key: str, value: str):
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, value),
+        )
+
+
+def delete_setting(key: str):
+    with get_db() as conn:
+        conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+
+
 def calc_voucher_discount(price: int, v_row) -> tuple:
     """Tính số tiền giảm và giá cuối cùng (không âm)."""
     if not v_row:
@@ -562,6 +593,7 @@ def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("🧑‍💻 Reg FB thuê", callback_data="reg_fb"),
+            InlineKeyboardButton("📖 Hướng dẫn", callback_data="guide"),
         ],
         [
             InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
@@ -830,6 +862,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "history_tx",
         "support",
         "reg_fb",
+        "guide",
         "admin_panel",
         "send_bill",
         "cancel_bill",
@@ -1314,6 +1347,49 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
         ]
         await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
+
+    elif data == "guide":
+        vid_id = get_setting("guide_video_file_id")
+        vid_caption = get_setting("guide_video_caption")
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🔙 Trang chủ", callback_data="home")]]
+        )
+        if not vid_id:
+            await safe_edit_or_send(
+                update,
+                context,
+                "📖 <b>HƯỚNG DẪN ĐĂNG NHẬP</b>\n\n"
+                "<i>Admin đang cập nhật video hướng dẫn. Vui lòng quay lại sau!</i>",
+                kb,
+            )
+            return
+
+        caption_text = (
+            f"📖 <b>HƯỚNG DẪN ĐĂNG NHẬP</b>\n\n{html.escape(vid_caption)}"
+            if vid_caption
+            else "📖 <b>HƯỚNG DẪN ĐĂNG NHẬP</b>\n\n<i>Xem video phía trên để làm theo đúng các bước nhé!</i>"
+        )
+        try:
+            await context.bot.send_video(
+                chat_id=user_id,
+                video=vid_id,
+                caption=caption_text,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+            if query.message:
+                try:
+                    await query.message.delete()
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.error(f"Lỗi gửi video hướng dẫn: {e}")
+            await safe_edit_or_send(
+                update,
+                context,
+                "⚠️ Không gửi được video hướng dẫn lúc này. Vui lòng báo Admin cập nhật lại bằng lệnh <code>/setvideo</code>.",
+                kb,
+            )
 
     elif data == "send_bill":
         context.user_data["awaiting_bill"] = True
@@ -1815,6 +1891,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• <code>/taoma CODE | GIẢM | LƯỢT | ĐTT</code> — Tạo mã giảm (ĐTT mặc định 5k)\n"
             f"• <code>/dsvoucher</code> — Xem danh sách mã giảm giá\n"
             f"• <code>/xoama CODE</code> — Xoá mã giảm giá\n"
+            f"• <code>/setvideo</code> — Gửi video hướng dẫn đăng nhập cho khách\n"
+            f"• <code>/xoavideo</code> — Xoá video hướng dẫn đăng nhập\n"
             f"• <i>Hoặc gửi thẳng file <code>.txt</code> vào chat để nhập kho (khỏi sửa GitHub)</i>"
         )
         await safe_edit_or_send(
@@ -2455,6 +2533,21 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    if context.user_data.get("awaiting_guide_video"):
+        fname = (doc.file_name or "").lower()
+        mime = (doc.mime_type or "").lower()
+        if mime.startswith("video/") or fname.endswith((".mp4", ".mov", ".mkv", ".avi", ".webm")):
+            caption = (msg.caption or "").strip()
+            set_setting("guide_video_file_id", doc.file_id)
+            set_setting("guide_video_caption", caption)
+            context.user_data.pop("awaiting_guide_video", None)
+            await msg.reply_text(
+                f"✅ <b>Đã lưu video hướng dẫn đăng nhập!</b> (<code>{html.escape(doc.file_name or 'video')}</code>)\n"
+                f"Khách bấm nút <b>📖 Hướng dẫn</b> ở menu chính sẽ xem được ngay.",
+                parse_mode="HTML",
+            )
+            return
+
     if not (doc.file_name or "").lower().endswith(".txt"):
         return
 
@@ -2713,6 +2806,49 @@ async def admin_delete_voucher(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.message.reply_text(f"🗑 Đã xoá mã giảm giá <code>{html.escape(code)}</code>.", parse_mode="HTML")
 
 
+async def admin_set_video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Bật chế độ nhận video hướng dẫn đăng nhập từ Admin: /setvideo"""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    context.user_data["awaiting_guide_video"] = True
+    await update.message.reply_text(
+        "🎬 <b>CẬP NHẬT VIDEO HƯỚNG DẪN ĐĂNG NHẬP</b>\n\n"
+        "<i>Hãy gửi file <b>video</b> (MP4/MOV) vào đây (có thể kèm ghi chú hướng dẫn ở phần caption).\n"
+        "Bot sẽ lưu lại và phát cho khách khi họ bấm mục <b>📖 Hướng dẫn</b>.</i>",
+        parse_mode="HTML",
+    )
+
+
+async def admin_delete_video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    delete_setting("guide_video_file_id")
+    delete_setting("guide_video_caption")
+    context.user_data.pop("awaiting_guide_video", None)
+    await update.message.reply_text("🗑 Đã xoá video hướng dẫn đăng nhập.", parse_mode="HTML")
+
+
+async def handle_guide_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Nhận video hướng dẫn do Admin gửi khi đang bật /setvideo."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if not context.user_data.get("awaiting_guide_video"):
+        return
+    msg = update.effective_message
+    vid = msg.video if msg else None
+    if not vid:
+        return
+    caption = (msg.caption or "").strip()
+    set_setting("guide_video_file_id", vid.file_id)
+    set_setting("guide_video_caption", caption)
+    context.user_data.pop("awaiting_guide_video", None)
+    await msg.reply_text(
+        "✅ <b>Đã lưu video hướng dẫn đăng nhập!</b>\n"
+        "Khách bấm nút <b>📖 Hướng dẫn</b> ở menu chính sẽ xem được ngay.",
+        parse_mode="HTML",
+    )
+
+
 # ----------------- SEPAY WEBHOOK SERVER ----------------- #
 def extract_user_id(content: str) -> Optional[int]:
     # Ưu tiên mẫu nội dung mới: NAP123456789
@@ -2909,6 +3045,9 @@ async def main():
     app.add_handler(CommandHandler("taoma", admin_create_voucher))
     app.add_handler(CommandHandler("dsvoucher", admin_list_vouchers))
     app.add_handler(CommandHandler("xoama", admin_delete_voucher))
+    app.add_handler(CommandHandler("setvideo", admin_set_video_cmd))
+    app.add_handler(CommandHandler("xoavideo", admin_delete_video_cmd))
+    app.add_handler(MessageHandler(filters.VIDEO, handle_guide_video))
     app.add_handler(MessageHandler(filters.PHOTO, handle_bill_photo))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_error_handler(error_handler)
