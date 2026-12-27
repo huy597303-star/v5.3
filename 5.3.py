@@ -36,7 +36,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 # ----------------- CẤU HÌNH HỆ THỐNG ----------------- #
 # Khuyến nghị đặt biến môi trường khi deploy thực tế để bảo mật token
 TOKEN = os.getenv("BOT_TOKEN", "9124643930:AAGwIcWlz6DYBQXotvKC6RuiXncQH5vrjl0")
-ADMIN_IDS = [8913526767, 8945687632]
+ADMIN_IDS = [8913526767]
 SEPAY_API_TOKEN = os.getenv(
     "SEPAY_API_TOKEN",
     "9OAOWJ7EPNEIWSUMZ93V0OACREYI8U3JTFWS1LG7WVSK4DSCUCFZIX6XHFQNBE18",
