@@ -48,7 +48,7 @@ DB_PATH = os.getenv(
     "DB_PATH",
     "/data/bot_store.db" if os.path.isdir("/data") else "bot_store.db",
 )
-DEFAULT_PRICE = 1500
+DEFAULT_PRICE = 1000
 REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
 REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
 
@@ -190,6 +190,32 @@ def init_db():
                 total_price INTEGER NOT NULL,
                 status TEXT DEFAULT 'PENDING',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS vouchers (
+                code TEXT PRIMARY KEY,
+                discount_type TEXT NOT NULL,
+                discount_value INTEGER NOT NULL,
+                max_uses INTEGER DEFAULT 0,
+                used_count INTEGER DEFAULT 0,
+                active INTEGER DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS voucher_uses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                used_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(code, user_id)
             )
             """
         )
@@ -357,6 +383,150 @@ def get_user_stats(user_id: int) -> dict:
 
 def fmt_vnd(amount: int) -> str:
     return f"{int(amount):,}đ".replace(",", ".")
+
+
+def calc_voucher_discount(price: int, v_row) -> tuple:
+    """Tính số tiền giảm và giá cuối cùng (không âm)."""
+    if not v_row:
+        return 0, price
+    v_type = str(v_row["discount_type"]).upper()
+    v_val = int(v_row["discount_value"])
+    if v_type == "PERCENT":
+        discount = int(price * min(max(v_val, 0), 100) / 100)
+    else:
+        discount = max(v_val, 0)
+    discount = min(discount, price)
+    return discount, max(price - discount, 0)
+
+
+def validate_voucher_for_user(conn, code: str, user_id: int) -> tuple:
+    """Kiểm tra mã giảm giá hợp lệ cho user. Trả về (row, error_msg)."""
+    norm = (code or "").strip().upper()
+    if not norm:
+        return None, "Mã giảm giá trống."
+    row = conn.execute("SELECT * FROM vouchers WHERE code = ?", (norm,)).fetchone()
+    if not row:
+        return None, f"Mã <code>{html.escape(norm)}</code> không tồn tại."
+    if not int(row["active"]):
+        return None, f"Mã <code>{html.escape(norm)}</code> đã hết lượt dùng và tự động bị khoá."
+    max_uses = int(row["max_uses"])
+    used_count = int(row["used_count"])
+    if max_uses > 0 and used_count >= max_uses:
+        return None, f"Mã <code>{html.escape(norm)}</code> đã hết lượt sử dụng ({used_count}/{max_uses})."
+    used_by_user = conn.execute(
+        "SELECT 1 FROM voucher_uses WHERE code = ? AND user_id = ?", (norm, user_id)
+    ).fetchone()
+    if used_by_user:
+        return None, f"Bạn đã sử dụng mã <code>{html.escape(norm)}</code> trước đó rồi."
+    return row, ""
+
+
+async def show_buy_confirm(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    rep_id: int,
+    user_id: int,
+    send_new: bool = False,
+):
+    """Hiển thị màn hình xác nhận mua hàng (có hỗ trợ áp/gỡ mã giảm giá)."""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT product_name FROM accounts WHERE id = ?", (rep_id,)
+        ).fetchone()
+        if not row:
+            txt = "❌ <b>Sản phẩm không tồn tại hoặc đã hết hàng!</b>"
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Chọn lại", callback_data="buy_menu")]])
+            if send_new:
+                await update.effective_message.reply_text(txt, parse_mode="HTML", reply_markup=kb)
+            else:
+                await safe_edit_or_send(update, context, txt, kb)
+            return
+        product_name = row["product_name"]
+        qty = conn.execute(
+            "SELECT COUNT(*) AS c FROM accounts WHERE LOWER(TRIM(product_name)) = LOWER(TRIM(?)) AND status = 'AVAILABLE'",
+            (product_name,),
+        ).fetchone()["c"]
+        applied_code = context.user_data.get("applied_voucher")
+        v_row = None
+        if applied_code:
+            v_row, v_err = validate_voucher_for_user(conn, applied_code, user_id)
+            if v_err:
+                context.user_data.pop("applied_voucher", None)
+                applied_code = None
+
+    price = get_product_price(product_name)
+    discount, final_price = calc_voucher_discount(price, v_row)
+    balance = get_user_balance(user_id)
+    safe_name = html.escape(product_name)
+
+    if qty <= 0:
+        txt = f"❌ <b>{safe_name}</b> vừa hết hàng!"
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Chọn lại", callback_data="buy_menu")]])
+        if send_new:
+            await update.effective_message.reply_text(txt, parse_mode="HTML", reply_markup=kb)
+        else:
+            await safe_edit_or_send(update, context, txt, kb)
+        return
+
+    voucher_line = ""
+    if v_row:
+        desc = f"-{v_row['discount_value']}%" if v_row["discount_type"] == "PERCENT" else f"-{fmt_vnd(discount)}"
+        voucher_line = (
+            f"🏷 Giá gốc: <s>{fmt_vnd(price)}</s>\n"
+            f"🎟 Mã <code>{html.escape(v_row['code'])}</code>: <b>{desc}</b> (-{fmt_vnd(discount)})\n"
+        )
+
+    if balance < final_price:
+        missing = final_price - balance
+        txt = (
+            f"❌ <b>SỐ DƯ KHÔNG ĐỦ</b>\n\n"
+            f"<blockquote>"
+            f"📌 Sản phẩm: <b>{safe_name}</b>\n"
+            f"{voucher_line}"
+            f"💳 Cần thanh toán: <b>{fmt_vnd(final_price)}</b>\n"
+            f"💰 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n"
+            f"📉 Còn thiếu: <b>{fmt_vnd(missing)}</b>"
+            f"</blockquote>"
+        )
+        kb_rows = [
+            [InlineKeyboardButton(f"💵 Nạp nhanh {fmt_vnd(missing)}", callback_data=f"qr_amt|{missing}")]
+        ]
+        if v_row:
+            kb_rows.append([InlineKeyboardButton("❌ Gỡ mã giảm giá", callback_data=f"remove_voucher|{rep_id}")])
+        else:
+            kb_rows.append([InlineKeyboardButton("🎟 Nhập mã giảm giá", callback_data=f"apply_voucher|{rep_id}")])
+        kb_rows.append([InlineKeyboardButton("🔙 Quay lại", callback_data="buy_menu")])
+        kb = InlineKeyboardMarkup(kb_rows)
+        if send_new:
+            await update.effective_message.reply_text(txt, parse_mode="HTML", reply_markup=kb)
+        else:
+            await safe_edit_or_send(update, context, txt, kb)
+        return
+
+    txt = (
+        f"🧾 <b>XÁC NHẬN ĐƠN HÀNG</b>\n\n"
+        f"<blockquote>"
+        f"📌 Sản phẩm: <b>{safe_name}</b>\n"
+        f"📦 Tồn kho: <b>{qty}</b>\n"
+        f"{voucher_line}"
+        f"🏷 Thanh toán: <b>{fmt_vnd(final_price)}</b>\n"
+        f"💰 Số dư sau mua: <b>{fmt_vnd(balance - final_price)}</b>"
+        f"</blockquote>\n\n"
+        f"Bạn có chắc chắn muốn mua sản phẩm này?"
+    )
+    kb_rows = [
+        [InlineKeyboardButton("✅ Xác nhận mua", callback_data=f"confirm_buy|{rep_id}")],
+    ]
+    if v_row:
+        kb_rows.append([InlineKeyboardButton("❌ Gỡ mã giảm giá", callback_data=f"remove_voucher|{rep_id}")])
+    else:
+        kb_rows.append([InlineKeyboardButton("🎟 Nhập mã giảm giá", callback_data=f"apply_voucher|{rep_id}")])
+    kb_rows.append([InlineKeyboardButton("🔙 Quay lại", callback_data="buy_menu")])
+    kb = InlineKeyboardMarkup(kb_rows)
+    if send_new:
+        await update.effective_message.reply_text(txt, parse_mode="HTML", reply_markup=kb)
+    else:
+        await safe_edit_or_send(update, context, txt, kb)
 
 
 # ----------------- GIAO DIỆN & TIỆN ÍCH HIỂN THỊ ----------------- #
@@ -719,90 +889,26 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("buy_id|"):
         rep_id = int(data.split("|", 1)[1])
-        with get_db() as conn:
-            row = conn.execute(
-                "SELECT product_name FROM accounts WHERE id = ?", (rep_id,)
-            ).fetchone()
-            if not row:
-                await safe_edit_or_send(
-                    update,
-                    context,
-                    "❌ <b>Sản phẩm không tồn tại hoặc đã hết hàng!</b>",
-                    InlineKeyboardMarkup(
-                        [[InlineKeyboardButton("🔙 Chọn lại", callback_data="buy_menu")]]
-                    ),
-                )
-                return
-            product_name = row["product_name"]
-            qty = conn.execute(
-                "SELECT COUNT(*) AS c FROM accounts WHERE LOWER(TRIM(product_name)) = LOWER(TRIM(?)) AND status = 'AVAILABLE'",
-                (product_name,),
-            ).fetchone()["c"]
+        context.user_data.pop("awaiting_voucher_rep_id", None)
+        await show_buy_confirm(update, context, rep_id, user_id)
 
-        price = get_product_price(product_name)
-        balance = get_user_balance(user_id)
-        safe_name = html.escape(product_name)
-
-        if qty <= 0:
-            await safe_edit_or_send(
-                update,
-                context,
-                f"❌ <b>{safe_name}</b> vừa hết hàng!",
-                InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("🔙 Chọn lại", callback_data="buy_menu")]]
-                ),
-            )
-            return
-
-        if balance < price:
-            missing = price - balance
-            await safe_edit_or_send(
-                update,
-                context,
-                f"❌ <b>SỐ DƯ KHÔNG ĐỦ</b>\n\n"
-                f"<blockquote>"
-                f"📌 Sản phẩm: <b>{safe_name}</b>\n"
-                f"🏷 Giá bán: <b>{fmt_vnd(price)}</b>\n"
-                f"💰 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n"
-                f"📉 Còn thiếu: <b>{fmt_vnd(missing)}</b>"
-                f"</blockquote>",
-                InlineKeyboardMarkup(
-                    [
-                        [
-                            InlineKeyboardButton(
-                                f"💵 Nạp nhanh {fmt_vnd(missing)}",
-                                callback_data=f"qr_amt|{missing}",
-                            )
-                        ],
-                        [InlineKeyboardButton("🔙 Quay lại", callback_data="buy_menu")],
-                    ]
-                ),
-            )
-            return
-
-        # Bước xác nhận mua để tránh bấm nhầm
+    elif data.startswith("apply_voucher|"):
+        rep_id = int(data.split("|", 1)[1])
+        context.user_data["awaiting_voucher_rep_id"] = rep_id
         await safe_edit_or_send(
             update,
             context,
-            f"🧾 <b>XÁC NHẬN ĐƠN HÀNG</b>\n\n"
-            f"<blockquote>"
-            f"📌 Sản phẩm: <b>{safe_name}</b>\n"
-            f"📦 Tồn kho: <b>{qty}</b>\n"
-            f"🏷 Thanh toán: <b>{fmt_vnd(price)}</b>\n"
-            f"💰 Số dư sau mua: <b>{fmt_vnd(balance - price)}</b>"
-            f"</blockquote>\n\n"
-            f"Bạn có chắc chắn muốn mua sản phẩm này?",
+            "🎟 <b>NHẬP MÃ GIẢM GIÁ</b>\n\n"
+            "<i>Hãy gửi mã giảm giá vào chat (ví dụ: <code>GIAM2K</code> hoặc <code>SALE10</code>).</i>",
             InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "✅ Xác nhận mua", callback_data=f"confirm_buy|{rep_id}"
-                        )
-                    ],
-                    [InlineKeyboardButton("🔙 Quay lại", callback_data="buy_menu")],
-                ]
+                [[InlineKeyboardButton("❌ Huỷ", callback_data=f"buy_id|{rep_id}")]]
             ),
         )
+
+    elif data.startswith("remove_voucher|"):
+        rep_id = int(data.split("|", 1)[1])
+        context.user_data.pop("applied_voucher", None)
+        await show_buy_confirm(update, context, rep_id, user_id)
 
     elif data.startswith("confirm_buy|"):
         rep_id = int(data.split("|", 1)[1])
@@ -843,16 +949,28 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         price = int(r["price"])
                         break
 
+            applied_code = context.user_data.get("applied_voucher")
+            v_row = None
+            discount = 0
+            final_price = price
+            if applied_code:
+                v_row, v_err = validate_voucher_for_user(conn, applied_code, user_id)
+                if v_err:
+                    context.user_data.pop("applied_voucher", None)
+                    applied_code = None
+                else:
+                    discount, final_price = calc_voucher_discount(price, v_row)
+
             bal_row = cursor.execute(
                 "SELECT balance FROM users WHERE user_id = ?", (user_id,)
             ).fetchone()
             current_balance = int(bal_row["balance"]) if bal_row else 0
-            if current_balance < price:
+            if current_balance < final_price:
                 cursor.execute("ROLLBACK")
                 await safe_edit_or_send(
                     update,
                     context,
-                    f"❌ Số dư không đủ! Cần <b>{fmt_vnd(price)}</b>, hiện có <b>{fmt_vnd(current_balance)}</b>.",
+                    f"❌ Số dư không đủ! Cần <b>{fmt_vnd(final_price)}</b>, hiện có <b>{fmt_vnd(current_balance)}</b>.",
                     InlineKeyboardMarkup(
                         [
                             [
@@ -891,17 +1009,35 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "UPDATE accounts SET status = 'SOLD', buyer_id = ?, sold_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'AVAILABLE'",
                 (user_id, acc_id),
             )
+            if v_row:
+                cursor.execute(
+                    """
+                    UPDATE vouchers
+                    SET used_count = used_count + 1,
+                        active = CASE
+                            WHEN max_uses > 0 AND (used_count + 1) >= max_uses THEN 0
+                            ELSE active
+                        END
+                    WHERE code = ?
+                    """,
+                    (v_row["code"],),
+                )
+                cursor.execute(
+                    "INSERT INTO voucher_uses (code, user_id) VALUES (?, ?)",
+                    (v_row["code"], user_id),
+                )
             cursor.execute(
                 "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
-                (price, user_id, price),
+                (final_price, user_id, final_price),
             )
             cursor.execute(
                 "INSERT INTO orders (user_id, product_name, account_info, price) VALUES (?, ?, ?, ?)",
-                (user_id, product_name, account_info, price),
+                (user_id, product_name, account_info, final_price),
             )
             order_id = cursor.lastrowid
-            new_balance = current_balance - price
+            new_balance = current_balance - final_price
             cursor.execute("COMMIT")
+            context.user_data.pop("applied_voucher", None)
         except Exception as e:
             logger.error(f"Lỗi mua hàng: {e}")
             try:
@@ -929,7 +1065,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✅ <b>MUA HÀNG THÀNH CÔNG (#{order_id})</b>\n\n"
             f"<blockquote>"
             f"📌 <b>Sản phẩm:</b> {safe_name}\n"
-            f"💸 <b>Đã trừ:</b> {fmt_vnd(price)}\n"
+            + (f"🎟 <b>Mã giảm:</b> <code>{html.escape(v_row['code'])}</code> (-{fmt_vnd(discount)})\n" if v_row else "")
+            + f"💸 <b>Đã trừ:</b> {fmt_vnd(final_price)}\n"
             f"💰 <b>Số dư còn lại:</b> {fmt_vnd(new_balance)}"
             f"</blockquote>\n\n"
             f"🔑 <b>Thông tin tài khoản:</b>\n"
@@ -958,7 +1095,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"<blockquote>"
             f"👤 <b>Khách:</b> {html.escape(user.full_name or 'Người dùng')} (<code>{user_id}</code>)\n"
             f"📌 <b>Sản phẩm:</b> {safe_name}\n"
-            f"💰 <b>Giá bán:</b> {fmt_vnd(price)}\n"
+            f"💰 <b>Giá bán:</b> {fmt_vnd(final_price)}"
+            + (f" (mã <code>{html.escape(v_row['code'])}</code> -{fmt_vnd(discount)})" if v_row else "")
+            + "\n"
             f"📦 <b>Còn lại trong kho:</b> <b>{left_qty}</b>"
             f"</blockquote>\n\n"
             f"🗑 <b>Acc đã bán (nhớ xoá khỏi GitHub/danhsach.txt):</b>\n"
@@ -1652,6 +1791,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• <code>/tru [user_id] [số_tiền]</code> — Trừ tiền user\n"
             f"• <code>/daban</code> — Xem lại 15 acc đã bán gần nhất\n"
             f"• <code>/trareg [mã_đơn]</code> — Gửi file trả đơn Reg FB cho khách\n"
+            f"• <code>/tb [nội_dung]</code> — Gửi thông báo chủ động tới toàn bộ khách\n"
+            f"• <code>/taoma CODE | GIẢM | LƯỢT</code> — Tạo mã giảm giá (tiền hoặc %)\n"
+            f"• <code>/dsvoucher</code> — Xem danh sách mã giảm giá\n"
+            f"• <code>/xoama CODE</code> — Xoá mã giảm giá\n"
             f"• <i>Hoặc gửi thẳng file <code>.txt</code> vào chat để nhập kho (khỏi sửa GitHub)</i>"
         )
         await safe_edit_or_send(
@@ -1707,33 +1850,41 @@ def import_accounts_from_text(text_content: str) -> tuple:
     return added, skipped, added_by_product
 
 
-async def broadcast_restock(bot, added_by_product: dict, exclude_ids=None) -> tuple:
-    """Tự động gửi thông báo cho tất cả user khi shop vừa lên hàng mới."""
-    if not added_by_product:
-        return 0, 0
+async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin chủ động gửi thông báo tới toàn bộ user: /tb <nội dung> (không tự spam khi nhập acc)."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    msg = update.effective_message
+    content = " ".join(context.args).strip() if context.args else ""
+    if not content:
+        await msg.reply_text(
+            "❌ Sai cú pháp! Dùng:\n"
+            "<code>/tb Nội dung thông báo cần gửi cho toàn bộ khách</code>\n\n"
+            "<i>Ví dụ: <code>/tb Shop vừa về thêm 20 acc FB mới + giảm giá hôm nay!</code></i>",
+            parse_mode="HTML",
+        )
+        return
 
-    exclude = set(exclude_ids or [])
     with get_db() as conn:
         user_ids = [
             int(r["user_id"])
             for r in conn.execute("SELECT user_id FROM users").fetchall()
-            if int(r["user_id"]) not in exclude
+            if int(r["user_id"]) not in set(ADMIN_IDS)
         ]
 
     if not user_ids:
-        return 0, 0
+        await msg.reply_text("⚠️ Chưa có user nào trong hệ thống để gửi thông báo.")
+        return
 
-    lines = ["🔥 <b>SHOP VỪA LÊN HÀNG MỚI!</b>\n", "<blockquote>"]
-    for name, qty in added_by_product.items():
-        price = get_product_price(name)
-        lines.append(
-            f"• <b>{html.escape(name)}</b>\n"
-            f"   └ Thêm: <b>+{qty} acc</b>  •  Giá: <b>{fmt_vnd(price)}</b>"
-        )
-    lines.append("</blockquote>\n")
-    lines.append("⚡ <i>Số lượng có hạn — bấm nút bên dưới để mua ngay!</i>")
-    msg_text = "\n".join(lines)
+    status_msg = await msg.reply_text(
+        f"⏳ Đang gửi thông báo tới <b>{len(user_ids)}</b> khách...",
+        parse_mode="HTML",
+    )
 
+    text_out = (
+        f"📢 <b>THÔNG BÁO TỪ SHOP</b>\n\n"
+        f"<blockquote>{html.escape(content)}</blockquote>"
+    )
     kb = InlineKeyboardMarkup(
         [
             [
@@ -1744,19 +1895,26 @@ async def broadcast_restock(bot, added_by_product: dict, exclude_ids=None) -> tu
     )
 
     sent_ok = 0
+    failed = 0
     for uid in user_ids:
         try:
-            await bot.send_message(
+            await context.bot.send_message(
                 chat_id=uid,
-                text=msg_text,
+                text=text_out,
                 parse_mode="HTML",
                 reply_markup=kb,
             )
             sent_ok += 1
         except Exception:
-            pass
-        await asyncio.sleep(0.05)  # Tránh giới hạn tốc độ gửi tin của Telegram
-    return sent_ok, len(user_ids)
+            failed += 1
+        await asyncio.sleep(0.05)
+
+    await status_msg.edit_text(
+        f"✅ <b>Đã gửi thông báo xong!</b>\n"
+        f"📨 Thành công: <b>{sent_ok}/{len(user_ids)}</b> khách\n"
+        f"🚫 Không gửi được (chặn bot / lỗi): <b>{failed}</b>",
+        parse_mode="HTML",
+    )
 
 
 async def admin_import_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1766,17 +1924,11 @@ async def admin_import_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
         with open("danhsach.txt", "r", encoding="utf-8") as f:
             text_content = f.read()
 
-        added, skipped, added_by_product = import_accounts_from_text(text_content)
-        notify_line = ""
-        if added > 0:
-            sent_ok, total_u = await broadcast_restock(
-                context.bot, added_by_product, exclude_ids=ADMIN_IDS
-            )
-            notify_line = f"\n📣 Đã báo hàng mới tới: <b>{sent_ok}/{total_u}</b> khách"
+        added, skipped, _ = import_accounts_from_text(text_content)
         await update.message.reply_text(
             f"✅ <b>Import từ <code>danhsach.txt</code> hoàn tất!</b>\n"
             f"➕ Đã thêm mới: <b>{added}</b> tài khoản\n"
-            f"⏭ Tự bỏ qua (trùng / đã bán): <b>{skipped}</b>{notify_line}",
+            f"⏭ Tự bỏ qua (trùng / đã bán): <b>{skipped}</b>",
             parse_mode="HTML",
         )
     except FileNotFoundError:
@@ -1810,14 +1962,10 @@ async def admin_add_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
             (product_name, account_info),
         )
 
-    sent_ok, total_u = await broadcast_restock(
-        context.bot, {product_name: 1}, exclude_ids=ADMIN_IDS
-    )
     await update.message.reply_text(
         f"✅ <b>Thêm tài khoản thành công!</b>\n\n"
         f"📌 <b>Sản phẩm:</b> {html.escape(product_name)}\n"
-        f"📋 <b>Thông tin:</b> <code>{html.escape(account_info)}</code>\n"
-        f"📣 Đã báo hàng mới tới: <b>{sent_ok}/{total_u}</b> khách",
+        f"📋 <b>Thông tin:</b> <code>{html.escape(account_info)}</code>",
         parse_mode="HTML",
     )
 
@@ -2295,17 +2443,11 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
         raw_bytes = await tg_file.download_as_bytearray()
         text_content = raw_bytes.decode("utf-8", errors="ignore")
 
-        added, skipped, added_by_product = import_accounts_from_text(text_content)
-        notify_line = ""
-        if added > 0:
-            sent_ok, total_u = await broadcast_restock(
-                context.bot, added_by_product, exclude_ids=ADMIN_IDS
-            )
-            notify_line = f"\n📣 Đã báo hàng mới tới: <b>{sent_ok}/{total_u}</b> khách"
+        added, skipped, _ = import_accounts_from_text(text_content)
         await update.effective_message.reply_text(
             f"✅ <b>Nhập kho từ file <code>{html.escape(doc.file_name or 'list.txt')}</code> hoàn tất!</b>\n"
             f"➕ Đã thêm mới: <b>{added}</b> tài khoản\n"
-            f"⏭ Tự bỏ qua (trùng / đã bán): <b>{skipped}</b>{notify_line}",
+            f"⏭ Tự bỏ qua (trùng / đã bán): <b>{skipped}</b>",
             parse_mode="HTML",
         )
     except Exception as e:
@@ -2316,6 +2458,27 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    v_rep_id = context.user_data.get("awaiting_voucher_rep_id")
+    if v_rep_id:
+        msg = update.effective_message
+        user = update.effective_user
+        raw_code = (msg.text or "").strip().upper()
+        with get_db() as conn:
+            v_row, err_msg = validate_voucher_for_user(conn, raw_code, user.id)
+        if err_msg:
+            await msg.reply_text(
+                f"❌ {err_msg}\n<i>Gửi lại mã khác hoặc bấm Huỷ.</i>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("❌ Huỷ", callback_data=f"buy_id|{v_rep_id}")]]
+                ),
+            )
+            return
+        context.user_data.pop("awaiting_voucher_rep_id", None)
+        context.user_data["applied_voucher"] = v_row["code"]
+        await show_buy_confirm(update, context, int(v_rep_id), user.id, send_new=True)
+        return
+
     if not context.user_data.get("awaiting_reg_qty"):
         return
     msg = update.effective_message
@@ -2420,6 +2583,102 @@ async def admin_deliver_reg_cmd(update: Update, context: ContextTypes.DEFAULT_TY
             [[InlineKeyboardButton("❌ Huỷ trả đơn", callback_data="reg_deliver_cancel")]]
         ),
     )
+
+
+async def admin_create_voucher(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Tạo hoặc cập nhật mã giảm giá: /taoma CODE | GIẢM (số tiền hoặc %) | LƯỢT (0 = không giới hạn)."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    raw = " ".join(context.args).strip()
+    if "|" not in raw:
+        await update.message.reply_text(
+            "❌ Sai cú pháp! Dùng:\n"
+            "• <code>/taoma GIAM2K | 2000 | 50</code> (giảm 2.000đ, tối đa 50 lượt)\n"
+            "• <code>/taoma SALE10 | 10% | 100</code> (giảm 10%, tối đa 100 lượt)\n"
+            "• <i>Bỏ qua số lượt = không giới hạn</i>",
+            parse_mode="HTML",
+        )
+        return
+    try:
+        parts = [p.strip() for p in raw.split("|")]
+        code = re.sub(r"\s+", "", parts[0]).upper()
+        if not code:
+            raise ValueError("Mã không được để trống")
+        disc_raw = parts[1].strip()
+        if disc_raw.endswith("%"):
+            d_type = "PERCENT"
+            d_val = int(disc_raw[:-1].replace(",", ".").split(".")[0])
+            if d_val <= 0 or d_val > 100:
+                raise ValueError("Phần trăm giảm phải từ 1 đến 100%")
+        else:
+            d_type = "FIXED"
+            d_val = int(re.sub(r"[^\d]", "", disc_raw) or "0")
+            if d_val <= 0:
+                raise ValueError("Số tiền giảm phải > 0")
+        max_uses = 0
+        if len(parts) >= 3 and parts[2]:
+            max_uses = max(0, int(re.sub(r"[^\d]", "", parts[2]) or "0"))
+
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO vouchers (code, discount_type, discount_value, max_uses, used_count, active)
+                VALUES (?, ?, ?, ?, 0, 1)
+                ON CONFLICT(code) DO UPDATE SET
+                    discount_type = excluded.discount_type,
+                    discount_value = excluded.discount_value,
+                    max_uses = excluded.max_uses,
+                    active = 1
+                """,
+                (code, d_type, d_val, max_uses),
+            )
+        desc = f"{d_val}%" if d_type == "PERCENT" else fmt_vnd(d_val)
+        limit_txt = f"{max_uses} lượt" if max_uses > 0 else "Không giới hạn"
+        await update.message.reply_text(
+            f"✅ <b>Đã tạo/cập nhật mã giảm giá!</b>\n\n"
+            f"🎟 Mã: <code>{html.escape(code)}</code>\n"
+            f"💸 Mức giảm: <b>{desc}</b>\n"
+            f"🔢 Giới hạn: <b>{limit_txt}</b>\n"
+            f"<i>Mỗi khách chỉ dùng được 1 lần / mã.</i>",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        await update.message.reply_text(f"❌ Lỗi: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+
+
+async def admin_list_vouchers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    with get_db() as conn:
+        rows = conn.execute("SELECT * FROM vouchers ORDER BY created_at DESC").fetchall()
+    if not rows:
+        await update.message.reply_text("🎟 Chưa có mã giảm giá nào. Dùng <code>/taoma</code> để tạo.", parse_mode="HTML")
+        return
+    lines = ["🎟 <b>DANH SÁCH MÃ GIẢM GIÁ</b>\n"]
+    for r in rows:
+        desc = f"{r['discount_value']}%" if r["discount_type"] == "PERCENT" else fmt_vnd(r["discount_value"])
+        max_u = int(r["max_uses"])
+        used_txt = f"{r['used_count']}/{max_u}" if max_u > 0 else f"{r['used_count']}/∞"
+        st = "✅" if int(r["active"]) else "⛔"
+        lines.append(f"{st} <code>{html.escape(r['code'])}</code> — Giảm <b>{desc}</b> ({used_txt})")
+    lines.append("\n<i>Dùng <code>/xoama MÃ</code> để xoá mã.</i>")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def admin_delete_voucher(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if not context.args:
+        await update.message.reply_text("❌ Sai cú pháp! Dùng: <code>/xoama MÃ</code>", parse_mode="HTML")
+        return
+    code = context.args[0].strip().upper()
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM vouchers WHERE code = ?", (code,))
+        conn.execute("DELETE FROM voucher_uses WHERE code = ?", (code,))
+    if cur.rowcount == 0:
+        await update.message.reply_text(f"❌ Không tìm thấy mã <code>{html.escape(code)}</code>.", parse_mode="HTML")
+        return
+    await update.message.reply_text(f"🗑 Đã xoá mã giảm giá <code>{html.escape(code)}</code>.", parse_mode="HTML")
 
 
 # ----------------- SEPAY WEBHOOK SERVER ----------------- #
@@ -2613,6 +2872,11 @@ async def main():
     app.add_handler(CommandHandler("duyet", admin_approve_bill))
     app.add_handler(CommandHandler("daban", admin_sold_accounts))
     app.add_handler(CommandHandler("trareg", admin_deliver_reg_cmd))
+    app.add_handler(CommandHandler("tb", admin_broadcast))
+    app.add_handler(CommandHandler("thongbao", admin_broadcast))
+    app.add_handler(CommandHandler("taoma", admin_create_voucher))
+    app.add_handler(CommandHandler("dsvoucher", admin_list_vouchers))
+    app.add_handler(CommandHandler("xoama", admin_delete_voucher))
     app.add_handler(MessageHandler(filters.PHOTO, handle_bill_photo))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_error_handler(error_handler)
