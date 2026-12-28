@@ -48,7 +48,7 @@ DB_PATH = os.getenv(
     "DB_PATH",
     "/data/bot_store.db" if os.path.isdir("/data") else "bot_store.db",
 )
-DEFAULT_PRICE = 800
+DEFAULT_PRICE = 7000
 REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
 REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
 
@@ -84,7 +84,7 @@ WARRANTY_POLICY = """CHÍNH SÁCH BẢO HÀNH (10 GIỜ)
 
 # Bảng giá mặc định (tự động đồng bộ vào database khi khởi chạy)
 DEFAULT_PRICES = {
-    "voucher 10 bumx": 800,
+    "voucher 10 bumx": 7000,
 }
 
 # ----------------- DATABASE ----------------- #
@@ -327,22 +327,39 @@ def update_user_balance(
         return True
 
 
+def norm_product_key(name: str) -> str:
+    """Chuẩn hoá tên sản phẩm: gộp nhiều khoảng trắng, chuẩn hoá dấu gạch ngang & chữ thường."""
+    s = (name or "").replace("\u00a0", " ")
+    s = s.replace("–", "-").replace("—", "-").replace("−", "-")
+    s = re.sub(r"\s+", " ", s).strip().lower()
+    return s
+
+
 def get_product_price(product_name: str) -> int:
-    key = product_name.strip().lower()
+    raw_key = (product_name or "").strip().lower()
+    norm_key = norm_product_key(product_name)
     with get_db() as conn:
         cursor = conn.cursor()
-        # Khớp chính xác trước
+        # 1. Khớp chính xác (cả key gốc lẫn key chuẩn hoá)
         row = cursor.execute(
-            "SELECT price FROM product_prices WHERE product_key = ?", (key,)
+            "SELECT price FROM product_prices WHERE product_key = ? OR product_key = ?",
+            (raw_key, norm_key),
         ).fetchone()
         if row:
             return int(row["price"])
-        # Khớp từ khóa con
+        # 2. Quét toàn bộ bảng giá theo norm_product_key (trị dứt điểm lỗi 2 dấu cách / gạch ngang lạ)
         rows = cursor.execute(
-            "SELECT product_key, price FROM product_prices"
+            "SELECT product_key, display_name, price FROM product_prices"
         ).fetchall()
         for r in rows:
-            if r["product_key"] in key:
+            rk = norm_product_key(r["product_key"])
+            dn = norm_product_key(r["display_name"])
+            if rk == norm_key or dn == norm_key:
+                return int(r["price"])
+        # 3. Khớp từ khóa con
+        for r in rows:
+            rk = norm_product_key(r["product_key"])
+            if rk and rk in norm_key:
                 return int(r["price"])
     return DEFAULT_PRICE
 
@@ -1040,16 +1057,20 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
 
             product_name = ref_row["product_name"]
-            p_key = product_name.strip().lower()
-            p_row = cursor.execute(
-                "SELECT price FROM product_prices WHERE product_key = ?", (p_key,)
-            ).fetchone()
-            if p_row:
-                unit_price = int(p_row["price"])
-            else:
+            p_norm = norm_product_key(product_name)
+            p_rows = cursor.execute(
+                "SELECT product_key, display_name, price FROM product_prices"
+            ).fetchall()
+            unit_price = None
+            for r in p_rows:
+                if norm_product_key(r["product_key"]) == p_norm or norm_product_key(r["display_name"]) == p_norm:
+                    unit_price = int(r["price"])
+                    break
+            if unit_price is None:
                 unit_price = DEFAULT_PRICE
-                for r in cursor.execute("SELECT product_key, price FROM product_prices").fetchall():
-                    if r["product_key"] in p_key:
+                for r in p_rows:
+                    rk = norm_product_key(r["product_key"])
+                    if rk and rk in p_norm:
                         unit_price = int(r["price"])
                         break
 
@@ -1974,7 +1995,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"<b>Các lệnh nhanh:</b>\n"
             f"• <code>/themacc Tên SP | Thông tin acc</code>\n"
             f"• <code>/import</code> — Nhập từ file <code>danhsach.txt</code>\n"
-            f"• <code>/setgia Tên SP | Giá_VNĐ</code>\n"
+            f"• <code>/setgia STT | Giá</code> — Đổi giá nhanh (vd: <code>/setgia 5 | 1500</code>)\n"
+            f"• <code>/xoasp STT</code> — Xoá cả 1 mục sản phẩm khỏi kho\n"
             f"• <code>/cong [user_id] [số_tiền]</code>\n"
             f"• <code>/loctrung</code> — Xoá acc bị thêm trùng trong kho\n"
             f"• <code>/xemkho</code> — Xem ID từng acc trong kho\n"
@@ -2165,22 +2187,40 @@ async def admin_add_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def admin_set_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Đặt giá sản phẩm theo TÊN hoặc SỐ THỨ TỰ trong kho: /setgia 5 | 1500"""
     if update.effective_user.id not in ADMIN_IDS:
         return
-    text_input = " ".join(context.args)
+    raw_msg = (update.effective_message.text or "")
+    m = re.match(r"^/setgia(?:@\w+)?\s+(.*)$", raw_msg, re.DOTALL | re.IGNORECASE)
+    text_input = m.group(1).strip() if m else " ".join(context.args)
     if "|" not in text_input:
         await update.message.reply_text(
-            "❌ Sai cú pháp! Dùng:\n<code>/setgia Tên sản phẩm | Giá_tiền</code>",
+            "❌ Sai cú pháp! Dùng 1 trong 2 cách:\n"
+            "• Theo số thứ tự (khuyên dùng): <code>/setgia 5 | 1500</code>\n"
+            "• Theo tên: <code>/setgia Tên sản phẩm | 1500</code>",
             parse_mode="HTML",
         )
         return
     try:
-        name, price_str = text_input.split("|", 1)
-        name = name.strip()
-        price = int(price_str.strip().replace(".", "").replace(",", ""))
+        target, price_str = text_input.split("|", 1)
+        target = target.strip()
+        price = parse_vnd_input(price_str)
         if price < 0:
             raise ValueError("Giá phải >= 0")
 
+        display_name = target
+        if target.isdigit():
+            items = get_grouped_stock()
+            idx = int(target)
+            if idx < 1 or idx > len(items):
+                await update.message.reply_text(
+                    f"❌ Không có sản phẩm số <b>{idx}</b> (kho hiện có {len(items)} mục).",
+                    parse_mode="HTML",
+                )
+                return
+            display_name = items[idx - 1]["name"]
+
+        p_key = norm_product_key(display_name)
         with get_db() as conn:
             conn.execute(
                 """
@@ -2188,14 +2228,62 @@ async def admin_set_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 VALUES (?, ?, ?)
                 ON CONFLICT(product_key) DO UPDATE SET display_name = ?, price = ?
                 """,
-                (name.lower(), name, price, name, price),
+                (p_key, display_name, price, display_name, price),
             )
         await update.message.reply_text(
-            f"✅ Đã cập nhật giá cho <b>{html.escape(name)}</b>: <b>{fmt_vnd(price)}</b>",
+            f"✅ Đã cập nhật giá cho <b>{html.escape(display_name)}</b>: <b>{fmt_vnd(price)}</b>",
             parse_mode="HTML",
         )
     except Exception as e:
         await update.message.reply_text(f"❌ Lỗi: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+
+
+async def admin_delete_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Xoá toàn bộ tài khoản đang bán (AVAILABLE) của 1 sản phẩm theo STT hoặc TÊN: /xoasp 2"""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    raw_msg = (update.effective_message.text or "")
+    m = re.match(r"^/xoasp(?:@\w+)?\s+(.*)$", raw_msg, re.DOTALL | re.IGNORECASE)
+    target = m.group(1).strip() if m else " ".join(context.args).strip()
+    if not target:
+        await update.message.reply_text(
+            "❌ Sai cú pháp! Dùng:\n"
+            "• Theo số thứ tự trong kho: <code>/xoasp 2</code>\n"
+            "• Theo tên: <code>/xoasp Tên sản phẩm</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    product_name = target
+    if target.isdigit():
+        items = get_grouped_stock()
+        idx = int(target)
+        if idx < 1 or idx > len(items):
+            await update.message.reply_text(
+                f"❌ Không có sản phẩm số <b>{idx}</b> (kho hiện có {len(items)} mục).",
+                parse_mode="HTML",
+            )
+            return
+        product_name = items[idx - 1]["name"]
+
+    target_norm = norm_product_key(product_name)
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id, product_name FROM accounts WHERE status = 'AVAILABLE'"
+        ).fetchall()
+        ids_to_del = [r["id"] for r in rows if norm_product_key(r["product_name"]) == target_norm]
+        if not ids_to_del:
+            await update.message.reply_text(
+                f"❌ Không tìm thấy tài khoản nào đang bán thuộc <b>{html.escape(product_name)}</b>.",
+                parse_mode="HTML",
+            )
+            return
+        conn.executemany("DELETE FROM accounts WHERE id = ?", [(i,) for i in ids_to_del])
+    await update.message.reply_text(
+        f"🗑 Đã xoá <b>{len(ids_to_del)}</b> tài khoản đang bán của mục:\n"
+        f"<b>{html.escape(product_name)}</b>",
+        parse_mode="HTML",
+    )
 
 
 async def admin_add_money(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2322,25 +2410,44 @@ async def handle_bill_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def admin_dedupe_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Lọc trùng acc: /loctrung (cùng sản phẩm) hoặc /loctrung all (xuyên toàn kho, trị trùng V2/V3)."""
     if update.effective_user.id not in ADMIN_IDS:
         return
+    cross_all = bool(context.args and context.args[0].strip().lower() == "all")
     with get_db() as conn:
         cursor = conn.cursor()
-        cursor.execute(
-            """
-            DELETE FROM accounts
-            WHERE status = 'AVAILABLE'
-              AND id NOT IN (
-                  SELECT MIN(id)
-                  FROM accounts
-                  WHERE status = 'AVAILABLE'
-                  GROUP BY LOWER(TRIM(product_name)), TRIM(account_info)
-              )
-            """
-        )
+        if cross_all:
+            cursor.execute(
+                """
+                DELETE FROM accounts
+                WHERE status = 'AVAILABLE'
+                  AND id NOT IN (
+                      SELECT MIN(id)
+                      FROM accounts
+                      WHERE status = 'AVAILABLE'
+                      GROUP BY TRIM(account_info)
+                  )
+                """
+            )
+        else:
+            cursor.execute(
+                """
+                DELETE FROM accounts
+                WHERE status = 'AVAILABLE'
+                  AND id NOT IN (
+                      SELECT MIN(id)
+                      FROM accounts
+                      WHERE status = 'AVAILABLE'
+                      GROUP BY LOWER(TRIM(product_name)), TRIM(account_info)
+                  )
+                """
+            )
         removed = cursor.rowcount
+    scope = "xuyên toàn bộ sản phẩm" if cross_all else "trong cùng sản phẩm"
+    hint = "\n<i>(Nếu 2 mục khác tên bị trùng cùng list acc, gõ <code>/loctrung all</code> hoặc <code>/xoasp [STT]</code>)</i>" if not cross_all else ""
     await update.message.reply_text(
-        f"✅ <b>Đã lọc trùng kho hàng!</b>\n🗑 Số tài khoản bị trùng đã xoá: <b>{removed}</b>",
+        f"✅ <b>Đã lọc trùng kho hàng ({scope})!</b>\n"
+        f"🗑 Số tài khoản bị trùng đã xoá: <b>{removed}</b>{hint}",
         parse_mode="HTML",
     )
 
@@ -3153,6 +3260,7 @@ async def main():
     app.add_handler(CommandHandler("loctrung", admin_dedupe_accounts))
     app.add_handler(CommandHandler("xemkho", admin_list_stock_ids))
     app.add_handler(CommandHandler("xoaacc", admin_delete_account))
+    app.add_handler(CommandHandler("xoasp", admin_delete_product))
     app.add_handler(CommandHandler("duyet", admin_approve_bill))
     app.add_handler(CommandHandler("daban", admin_sold_accounts))
     app.add_handler(CommandHandler("trareg", admin_deliver_reg_cmd))
