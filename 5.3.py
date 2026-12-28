@@ -48,7 +48,7 @@ DB_PATH = os.getenv(
     "DB_PATH",
     "/data/bot_store.db" if os.path.isdir("/data") else "bot_store.db",
 )
-DEFAULT_PRICE = 7000
+DEFAULT_PRICE = 800
 REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
 REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
 
@@ -84,7 +84,7 @@ WARRANTY_POLICY = """CHÍNH SÁCH BẢO HÀNH (10 GIỜ)
 
 # Bảng giá mặc định (tự động đồng bộ vào database khi khởi chạy)
 DEFAULT_PRICES = {
-    "voucher 10 bumx": 7000,
+    "voucher 10 bumx": 800,
 }
 
 # ----------------- DATABASE ----------------- #
