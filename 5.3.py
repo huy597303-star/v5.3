@@ -1,5 +1,9 @@
 import asyncio
+import base64
+import hashlib
 import hmac
+import struct
+import time
 import html
 import io
 import json
@@ -438,6 +442,40 @@ def delete_setting(key: str):
         conn.execute("DELETE FROM settings WHERE key = ?", (key,))
 
 
+def extract_2fa_secret(raw_input: str) -> str:
+    """Trích xuất chuỗi key Base32 từ key rời hoặc nguyên dòng acc UID|PASS|2FA."""
+    s = (raw_input or "").strip()
+    if "|" in s:
+        candidates = []
+        for part in s.split("|"):
+            cleaned = re.sub(r"[^A-Za-z2-7]", "", part).upper()
+            if len(cleaned) >= 16 and len(cleaned) % 4 in (0, 2) or (len(cleaned) >= 16 and re.fullmatch(r"[A-Z2-7]+", cleaned)):
+                if not part.strip().isdigit():
+                    candidates.append(cleaned)
+        if candidates:
+            # Ưu tiên phần giống Base32 (thường là trường 2FA có cả chữ và số, dài 16-64 ký tự)
+            return candidates[0]
+    cleaned = re.sub(r"\s+", "", s).replace("-", "").upper().rstrip("=")
+    return cleaned
+
+
+def generate_totp(secret: str, digits: int = 6, interval: int = 30) -> tuple:
+    """Tạo mã TOTP 6 số chuẩn RFC 6238 (không cần thư viện ngoài). Trả về (code, remaining_sec)."""
+    clean = re.sub(r"[^A-Z2-7]", "", (secret or "").upper())
+    if len(clean) < 12:
+        raise ValueError("Key 2FA quá ngắn hoặc không đúng định dạng Base32.")
+    padded = clean + "=" * ((-len(clean)) % 8)
+    key = base64.b32decode(padded, casefold=True)
+    now = int(time.time())
+    counter = now // interval
+    remaining = interval - (now % interval)
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code_int).zfill(digits), remaining
+
+
 def calc_voucher_discount(price: int, v_row) -> tuple:
     """Tính số tiền giảm và giá cuối cùng (không âm)."""
     if not v_row:
@@ -633,6 +671,9 @@ def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton("🧑‍💻 Reg FB thuê", callback_data="reg_fb"),
             InlineKeyboardButton("📖 Hướng dẫn", callback_data="guide"),
+        ],
+        [
+            InlineKeyboardButton("🔐 Lấy mã 2FA", callback_data="get_2fa"),
         ],
         [
             InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
@@ -902,6 +943,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "support",
         "reg_fb",
         "guide",
+        "get_2fa",
         "admin_panel",
         "send_bill",
         "cancel_bill",
@@ -910,6 +952,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await clear_qr_messages(context, user_id)
 
     if data == "home":
+        context.user_data.pop("awaiting_2fa_key", None)
         ensure_user(user_id, user.full_name)
         await safe_edit_or_send(
             update, context, home_text(user.first_name, user_id), home_keyboard(user_id)
@@ -1507,6 +1550,56 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "⚠️ Không gửi được video hướng dẫn lúc này. Vui lòng báo Admin cập nhật lại bằng lệnh <code>/setvideo</code>.",
                 kb,
             )
+
+    elif data == "get_2fa":
+        context.user_data["awaiting_2fa_key"] = True
+        context.user_data.pop("awaiting_voucher_ctx", None)
+        context.user_data.pop("awaiting_buy_qty_rep_id", None)
+        context.user_data.pop("awaiting_reg_qty", None)
+        await safe_edit_or_send(
+            update,
+            context,
+            "🔐 <b>LẤY MÃ 2FA (TOTP) TỰ ĐỘNG</b>\n\n"
+            "<blockquote>"
+            "Gửi <b>chuỗi key 2FA</b> vào đây (ví dụ: <code>PWNCCZ4F2DBFHGQB</code>)\n"
+            "Hoặc dán nguyên dòng acc <code>UID|PASS|2FA</code> bot tự tách mã giúp bạn."
+            "</blockquote>\n"
+            "<i>💡 Có thể dùng nhanh lệnh <code>/2fa KEY_2FA</code> ở bất kỳ đâu.</i>",
+            InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Huỷ", callback_data="home")]]
+            ),
+        )
+
+    elif data == "refresh_2fa":
+        secret = context.user_data.get("last_2fa_key")
+        if not secret:
+            await query.answer("Bạn chưa nhập key 2FA nào!", show_alert=True)
+            return
+        try:
+            code, rem = generate_totp(secret)
+        except Exception as e:
+            await query.answer(f"Lỗi: {e}", show_alert=True)
+            return
+        tip = "⚠️ <i>Sắp hết hạn, hãy bấm Làm mới!</i>" if rem <= 5 else "<i>Chạm vào mã 6 số để sao chép.</i>"
+        await safe_edit_or_send(
+            update,
+            context,
+            f"🔐 <b>MÃ 2FA CỦA BẠN</b>\n\n"
+            f"<blockquote>"
+            f"🔢 Mã 6 số: <code>{code}</code>\n"
+            f"⏳ Còn hiệu lực: <b>{rem} giây</b>"
+            f"</blockquote>\n"
+            f"{tip}",
+            InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🔁 Làm mới mã", callback_data="refresh_2fa"),
+                        InlineKeyboardButton("🔑 Nhập key khác", callback_data="get_2fa"),
+                    ],
+                    [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+                ]
+            ),
+        )
 
     elif data == "send_bill":
         context.user_data["awaiting_bill"] = True
@@ -2774,6 +2867,45 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get("awaiting_2fa_key"):
+        msg = update.effective_message
+        secret = extract_2fa_secret(msg.text or "")
+        try:
+            code, rem = generate_totp(secret)
+        except Exception:
+            await msg.reply_text(
+                "❌ <b>Key 2FA không hợp lệ!</b>\n"
+                "<i>Vui lòng gửi chuỗi key Base32 (chỉ gồm chữ A–Z và số 2–7, tối thiểu 12 ký tự) "
+                "hoặc dán nguyên dòng <code>UID|PASS|2FA</code>.</i>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("❌ Huỷ", callback_data="home")]]
+                ),
+            )
+            return
+        context.user_data["last_2fa_key"] = secret
+        context.user_data.pop("awaiting_2fa_key", None)
+        tip = "⚠️ <i>Sắp hết hạn, hãy bấm Làm mới!</i>" if rem <= 5 else "<i>Chạm vào mã 6 số để sao chép.</i>"
+        await msg.reply_text(
+            f"🔐 <b>MÃ 2FA CỦA BẠN</b>\n\n"
+            f"<blockquote>"
+            f"🔢 Mã 6 số: <code>{code}</code>\n"
+            f"⏳ Còn hiệu lực: <b>{rem} giây</b>"
+            f"</blockquote>\n"
+            f"{tip}",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🔁 Làm mới mã", callback_data="refresh_2fa"),
+                        InlineKeyboardButton("🔑 Nhập key khác", callback_data="get_2fa"),
+                    ],
+                    [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+                ]
+            ),
+        )
+        return
+
     b_rep_id = context.user_data.get("awaiting_buy_qty_rep_id")
     if b_rep_id:
         msg = update.effective_message
@@ -3072,6 +3204,53 @@ async def handle_guide_video(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
 
 
+async def cmd_get_2fa(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Lệnh nhanh lấy mã 2FA: /2fa <KEY_2FA>"""
+    msg = update.effective_message
+    raw = " ".join(context.args).strip() if context.args else ""
+    if not raw:
+        context.user_data["awaiting_2fa_key"] = True
+        await msg.reply_text(
+            "🔐 <b>LẤY MÃ 2FA (TOTP)</b>\n\n"
+            "Dùng: <code>/2fa KEY_2FA</code>\n"
+            "Hoặc gửi thẳng key 2FA / dòng <code>UID|PASS|2FA</code> ngay bây giờ.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Huỷ", callback_data="home")]]
+            ),
+        )
+        return
+    secret = extract_2fa_secret(raw)
+    try:
+        code, rem = generate_totp(secret)
+    except Exception:
+        await msg.reply_text(
+            "❌ Key 2FA không hợp lệ! Vui lòng kiểm tra lại chuỗi Base32 (A–Z, 2–7).",
+            parse_mode="HTML",
+        )
+        return
+    context.user_data["last_2fa_key"] = secret
+    context.user_data.pop("awaiting_2fa_key", None)
+    await msg.reply_text(
+        f"🔐 <b>MÃ 2FA CỦA BẠN</b>\n\n"
+        f"<blockquote>"
+        f"🔢 Mã 6 số: <code>{code}</code>\n"
+        f"⏳ Còn hiệu lực: <b>{rem} giây</b>"
+        f"</blockquote>\n"
+        f"<i>Chạm vào mã 6 số để sao chép.</i>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🔁 Làm mới mã", callback_data="refresh_2fa"),
+                    InlineKeyboardButton("🔑 Nhập key khác", callback_data="get_2fa"),
+                ],
+                [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+            ]
+        ),
+    )
+
+
 # ----------------- SEPAY WEBHOOK SERVER ----------------- #
 def extract_user_id(content: str) -> Optional[int]:
     # Ưu tiên mẫu nội dung mới: NAP123456789
@@ -3271,6 +3450,7 @@ async def main():
     app.add_handler(CommandHandler("xoama", admin_delete_voucher))
     app.add_handler(CommandHandler("setvideo", admin_set_video_cmd))
     app.add_handler(CommandHandler("xoavideo", admin_delete_video_cmd))
+    app.add_handler(CommandHandler("2fa", cmd_get_2fa))
     app.add_handler(MessageHandler(filters.VIDEO, handle_guide_video))
     app.add_handler(MessageHandler(filters.PHOTO, handle_bill_photo))
     app.add_handler(CallbackQueryHandler(button_handler))
