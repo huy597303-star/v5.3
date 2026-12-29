@@ -55,6 +55,9 @@ DB_PATH = os.getenv(
 DEFAULT_PRICE = 7000
 REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
 REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
+REFERRAL_PERCENT = 5  # % hoa hồng thưởng giới thiệu khi bạn mới nạp tiền lần đầu (vd: 5 = 5%)
+LOW_STOCK_THRESHOLD = 2  # Ngưỡng cảnh báo sắp hết hàng cho Admin
+WARRANTY_HOURS = 10  # Thời hạn bảo hành đơn hàng (giờ)
 
 # Thông tin ngân hàng & VietQR
 # Danh sách ngân hàng nhận tiền (TPBank)
@@ -234,12 +237,29 @@ def init_db():
             """
         )
 
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS warranty_claims (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id INTEGER UNIQUE NOT NULL,
+                user_id INTEGER NOT NULL,
+                reason TEXT DEFAULT '',
+                status TEXT DEFAULT 'PENDING',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
         # Nâng cấp schema cũ nếu người dùng đã có sẵn bot_store.db từ bản trước
         user_cols = {r["name"] for r in cursor.execute("PRAGMA table_info(users)")}
         if "full_name" not in user_cols:
             cursor.execute("ALTER TABLE users ADD COLUMN full_name TEXT DEFAULT ''")
         if "created_at" not in user_cols:
             cursor.execute("ALTER TABLE users ADD COLUMN created_at TIMESTAMP")
+        if "referred_by" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN referred_by INTEGER")
+        if "ref_rewarded" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN ref_rewarded INTEGER DEFAULT 0")
 
         voucher_cols = {r["name"] for r in cursor.execute("PRAGMA table_info(vouchers)")}
         if "min_order" not in voucher_cols:
@@ -418,6 +438,125 @@ def get_user_stats(user_id: int) -> dict:
 
 def fmt_vnd(amount: int) -> str:
     return f"{int(amount):,}đ".replace(",", ".")
+
+
+async def try_reward_referrer(bot, user_id: int, deposit_amount: int):
+    """Thưởng REFERRAL_PERCENT (%) giá trị lần nạp đầu cho người giới thiệu (đúng 1 lần)."""
+    if REFERRAL_PERCENT <= 0 or deposit_amount <= 0:
+        return
+    bonus = int(deposit_amount * REFERRAL_PERCENT / 100)
+    if bonus <= 0:
+        return
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT full_name, referred_by, ref_rewarded FROM users WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        if not row or not row["referred_by"] or int(row["ref_rewarded"] or 0) == 1:
+            return
+        referrer_id = int(row["referred_by"])
+        if referrer_id == user_id:
+            return
+        cur = conn.execute(
+            "UPDATE users SET ref_rewarded = 1 WHERE user_id = ? AND COALESCE(ref_rewarded, 0) = 0",
+            (user_id,),
+        )
+        if cur.rowcount == 0:
+            return
+        friend_name = row["full_name"] or str(user_id)
+
+    credited = update_user_balance(
+        referrer_id,
+        bonus,
+        tx_type="REF_BONUS",
+        tx_ref=f"REF_{user_id}",
+        note=f"Hoa hồng {REFERRAL_PERCENT}% từ user {user_id} nạp {deposit_amount}đ",
+    )
+    if credited:
+        new_bal = get_user_balance(referrer_id)
+        try:
+            await bot.send_message(
+                chat_id=referrer_id,
+                text=(
+                    f"🎁 <b>NHẬN HOA HỒNG GIỚI THIỆU ({REFERRAL_PERCENT}%)!</b>\n\n"
+                    f"<blockquote>"
+                    f"👤 Bạn mới <b>{html.escape(friend_name)}</b> vừa nạp lần đầu: <b>{fmt_vnd(deposit_amount)}</b>\n"
+                    f"💰 Hoa hồng ({REFERRAL_PERCENT}%): <b>+{fmt_vnd(bonus)}</b>\n"
+                    f"💳 Số dư mới: <b>{fmt_vnd(new_bal)}</b>"
+                    f"</blockquote>"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+
+def build_stats_report() -> str:
+    """Báo cáo doanh thu hôm nay / 7 ngày / 30 ngày / tổng, top sản phẩm & top khách."""
+    with get_db() as conn:
+        today = conn.execute(
+            "SELECT COUNT(*) AS c, COALESCE(SUM(price), 0) AS s FROM orders WHERE date(created_at) = date('now')"
+        ).fetchone()
+        d7 = conn.execute(
+            "SELECT COUNT(*) AS c, COALESCE(SUM(price), 0) AS s FROM orders WHERE created_at >= datetime('now', '-7 days')"
+        ).fetchone()
+        d30 = conn.execute(
+            "SELECT COUNT(*) AS c, COALESCE(SUM(price), 0) AS s FROM orders WHERE created_at >= datetime('now', '-30 days')"
+        ).fetchone()
+        total = conn.execute(
+            "SELECT COUNT(*) AS c, COALESCE(SUM(price), 0) AS s FROM orders"
+        ).fetchone()
+        dep_total = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS s FROM transactions WHERE tx_type IN ('SEPAY', 'BILL_MANUAL') AND amount > 0"
+        ).fetchone()["s"]
+        pending_w = conn.execute(
+            "SELECT COUNT(*) AS c FROM warranty_claims WHERE status = 'PENDING'"
+        ).fetchone()["c"]
+        top_products = conn.execute(
+            """
+            SELECT product_name, COUNT(*) AS cnt, COALESCE(SUM(price), 0) AS rev
+            FROM orders
+            GROUP BY LOWER(TRIM(product_name))
+            ORDER BY cnt DESC, rev DESC
+            LIMIT 5
+            """
+        ).fetchall()
+        top_buyers = conn.execute(
+            """
+            SELECT u.user_id, COALESCE(u.full_name, '') AS full_name,
+                   COALESCE(SUM(t.amount), 0) AS dep
+            FROM transactions t
+            LEFT JOIN users u ON u.user_id = t.user_id
+            WHERE t.amount > 0 AND t.tx_type IN ('SEPAY', 'BILL_MANUAL', 'ADMIN')
+            GROUP BY t.user_id
+            ORDER BY dep DESC
+            LIMIT 5
+            """
+        ).fetchall()
+
+    lines = [
+        "📊 <b>THỐNG KÊ DOANH THU & BÁN HÀNG</b>\n",
+        "<blockquote>",
+        f"📅 <b>Hôm nay:</b> {today['c']} đơn — <b>{fmt_vnd(today['s'])}</b>",
+        f"📆 <b>7 ngày:</b> {d7['c']} đơn — <b>{fmt_vnd(d7['s'])}</b>",
+        f"🗓 <b>30 ngày:</b> {d30['c']} đơn — <b>{fmt_vnd(d30['s'])}</b>",
+        f"🏆 <b>Tổng cộng:</b> {total['c']} đơn — <b>{fmt_vnd(total['s'])}</b>",
+        f"💵 <b>Tổng nạp (SePay/Bill):</b> <b>{fmt_vnd(dep_total)}</b>",
+        f"🛠 <b>Bảo hành chờ xử lý:</b> <b>{pending_w}</b>",
+        "</blockquote>",
+    ]
+    if top_products:
+        lines.append("\n🔥 <b>Top sản phẩm bán chạy:</b>")
+        for idx, p in enumerate(top_products, start=1):
+            lines.append(
+                f"{idx}. {html.escape(p['product_name'][:32])} — <b>{p['cnt']}</b> đơn ({fmt_vnd(p['rev'])})"
+            )
+    if top_buyers:
+        lines.append("\n👑 <b>Top khách nạp nhiều:</b>")
+        for idx, b in enumerate(top_buyers, start=1):
+            bname = b["full_name"] or str(b["user_id"])
+            lines.append(f"{idx}. {html.escape(bname[:22])} (<code>{b['user_id']}</code>) — <b>{fmt_vnd(b['dep'])}</b>")
+    return "\n".join(lines)
 
 
 def get_setting(key: str, default: str = "") -> str:
@@ -674,6 +813,7 @@ def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("🔐 Lấy mã 2FA", callback_data="get_2fa"),
+            InlineKeyboardButton("🤝 Mời bạn bè", callback_data="referral"),
         ],
         [
             InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
@@ -910,7 +1050,40 @@ async def clear_qr_messages(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    with get_db() as conn:
+        is_new = conn.execute(
+            "SELECT 1 FROM users WHERE user_id = ?", (user.id,)
+        ).fetchone() is None
     ensure_user(user.id, user.full_name)
+
+    if is_new and context.args and context.args[0].startswith("ref_"):
+        ref_raw = context.args[0][4:].strip()
+        if ref_raw.isdigit():
+            ref_id = int(ref_raw)
+            if ref_id != user.id:
+                with get_db() as conn:
+                    exists_ref = conn.execute(
+                        "SELECT 1 FROM users WHERE user_id = ?", (ref_id,)
+                    ).fetchone()
+                    if exists_ref:
+                        conn.execute(
+                            "UPDATE users SET referred_by = ? WHERE user_id = ? AND referred_by IS NULL",
+                            (ref_id, user.id),
+                        )
+                if exists_ref:
+                    try:
+                        await context.bot.send_message(
+                            chat_id=ref_id,
+                            text=(
+                                f"🎉 <b>Bạn mới vừa tham gia qua link của bạn!</b>\n"
+                                f"👤 Tên: <b>{html.escape(user.full_name or 'Người dùng')}</b>\n"
+                                f"<i>Khi bạn ấy nạp tiền lần đầu, bạn sẽ tự động nhận hoa hồng <b>{REFERRAL_PERCENT}%</b>!</i>"
+                            ),
+                            parse_mode="HTML",
+                        )
+                    except Exception:
+                        pass
+
     await clear_qr_messages(context, user.id)
     await update.message.reply_text(
         home_text(user.first_name, user.id),
@@ -944,6 +1117,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "reg_fb",
         "guide",
         "get_2fa",
+        "referral",
+        "admin_stats",
         "admin_panel",
         "send_bill",
         "cancel_bill",
@@ -953,6 +1128,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "home":
         context.user_data.pop("awaiting_2fa_key", None)
+        context.user_data.pop("awaiting_warranty_oid", None)
         ensure_user(user_id, user.full_name)
         await safe_edit_or_send(
             update, context, home_text(user.first_name, user_id), home_keyboard(user_id)
@@ -1326,6 +1502,30 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 logger.warning(f"Không gửi được thông báo đơn #{order_id} cho admin {admin_id}: {e}")
 
+        if left_qty == 0:
+            alert_txt = (
+                f"🚨 <b>ĐÃ HẾT HÀNG!</b>\n"
+                f"📌 Sản phẩm: <b>{safe_name}</b>\n"
+                f"📦 Tồn kho hiện tại: <b>0 acc</b>\n"
+                f"<i>Hãy gửi file <code>.txt</code> hoặc dùng <code>/themacc</code> để bổ sung hàng ngay!</i>"
+            )
+            for admin_id in ADMIN_IDS:
+                try:
+                    await context.bot.send_message(chat_id=admin_id, text=alert_txt, parse_mode="HTML")
+                except Exception:
+                    pass
+        elif left_qty <= LOW_STOCK_THRESHOLD:
+            alert_txt = (
+                f"⚠️ <b>CẢNH BÁO SẮP HẾT HÀNG</b>\n"
+                f"📌 Sản phẩm: <b>{safe_name}</b>\n"
+                f"📦 Chỉ còn: <b>{left_qty} acc</b> trong kho!"
+            )
+            for admin_id in ADMIN_IDS:
+                try:
+                    await context.bot.send_message(chat_id=admin_id, text=alert_txt, parse_mode="HTML")
+                except Exception:
+                    pass
+
     elif data == "recharge" or data.startswith("qr_amt|"):
         amount = 0
         if data.startswith("qr_amt|"):
@@ -1417,6 +1617,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
                 InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
             ],
+            [InlineKeyboardButton("🤝 Mời bạn bè nhận thưởng", callback_data="referral")],
             [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
         ]
         await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
@@ -1447,7 +1648,26 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             text = "\n".join(lines)
 
-        keyboard = [
+        warranty_btns = []
+        if orders:
+            with get_db() as conn:
+                eligible = conn.execute(
+                    """
+                    SELECT o.id FROM orders o
+                    WHERE o.user_id = ?
+                      AND o.created_at >= datetime('now', ?)
+                      AND o.id NOT IN (SELECT order_id FROM warranty_claims)
+                    ORDER BY o.id DESC LIMIT 4
+                    """,
+                    (user_id, f"-{WARRANTY_HOURS} hours"),
+                ).fetchall()
+            for idx in range(0, len(eligible), 2):
+                pair = eligible[idx:idx + 2]
+                warranty_btns.append([
+                    InlineKeyboardButton(f"🛠 Báo lỗi #{e['id']}", callback_data=f"warranty_req|{e['id']}")
+                    for e in pair
+                ])
+        keyboard = warranty_btns + [
             [
                 InlineKeyboardButton("🧾 Đơn đã mua", callback_data="history_orders"),
                 InlineKeyboardButton("💵 Lịch sử nạp", callback_data="history_tx"),
@@ -1601,6 +1821,128 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ),
         )
 
+    elif data == "referral":
+        bot_me = await context.bot.get_me()
+        bot_user = bot_me.username or ""
+        ref_link = f"https://t.me/{bot_user}?start=ref_{user_id}"
+        with get_db() as conn:
+            total_invited = conn.execute(
+                "SELECT COUNT(*) AS c FROM users WHERE referred_by = ?", (user_id,)
+            ).fetchone()["c"]
+            rewarded = conn.execute(
+                "SELECT COUNT(*) AS c FROM users WHERE referred_by = ? AND ref_rewarded = 1", (user_id,)
+            ).fetchone()["c"]
+            bonus_sum = conn.execute(
+                "SELECT COALESCE(SUM(amount), 0) AS s FROM transactions WHERE user_id = ? AND tx_type = 'REF_BONUS'",
+                (user_id,),
+            ).fetchone()["s"]
+        share_text = quote(f"Shop acc & tiện ích 2FA tự động 24/7 uy tín, vào nhận acc Free & mã giảm giá ngay!")
+        share_url = f"https://t.me/share/url?url={quote(ref_link)}&text={share_text}"
+        await safe_edit_or_send(
+            update,
+            context,
+            f"🤝 <b>MỜI BẠN BÈ NHẬN THƯỞNG</b>\n\n"
+            f"<blockquote>"
+            f"🎁 Hoa hồng lần nạp đầu của bạn mới: <b>{REFERRAL_PERCENT}%</b>\n"
+            f"👥 Bạn bè đã mời: <b>{total_invited}</b>\n"
+            f"✅ Đã nhận thưởng: <b>{rewarded}</b> bạn\n"
+            f"💰 Tổng hoa hồng đã nhận: <b>{fmt_vnd(bonus_sum)}</b>"
+            f"</blockquote>\n\n"
+            f"🔗 <b>Link giới thiệu của bạn:</b>\n"
+            f"<code>{ref_link}</code>\n\n"
+            f"<i>Chạm vào link để sao chép hoặc bấm nút Chia sẻ bên dưới!</i>",
+            InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("📤 Chia sẻ link ngay", url=share_url)],
+                    [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+                ]
+            ),
+        )
+
+    elif data.startswith("warranty_req|"):
+        oid = int(data.split("|", 1)[1])
+        with get_db() as conn:
+            order = conn.execute(
+                """
+                SELECT id, product_name, created_at,
+                       CASE WHEN created_at >= datetime('now', ?) THEN 1 ELSE 0 END AS in_warranty
+                FROM orders WHERE id = ? AND user_id = ?
+                """,
+                (f"-{WARRANTY_HOURS} hours", oid, user_id),
+            ).fetchone()
+            existing_c = conn.execute(
+                "SELECT status FROM warranty_claims WHERE order_id = ?", (oid,)
+            ).fetchone()
+        if not order:
+            await query.answer("Không tìm thấy đơn hàng này!", show_alert=True)
+            return
+        if existing_c:
+            await query.answer(f"Đơn #{oid} đã gửi bảo hành ({existing_c['status']}).", show_alert=True)
+            return
+        if not int(order["in_warranty"]):
+            await query.answer(f"Đơn #{oid} đã quá hạn bảo hành {WARRANTY_HOURS} giờ!", show_alert=True)
+            return
+        context.user_data["awaiting_warranty_oid"] = oid
+        await safe_edit_or_send(
+            update,
+            context,
+            f"🛠 <b>YÊU CẦU BẢO HÀNH ĐƠN #{oid}</b>\n"
+            f"📌 Sản phẩm: <b>{html.escape(order['product_name'])}</b>\n\n"
+            f"<i>Hãy nhập ngắn gọn lỗi gặp phải (ví dụ: sai mật khẩu, checkpoint, không đăng nhập được...).</i>",
+            InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Huỷ", callback_data="history_orders")]]
+            ),
+        )
+
+    elif data.startswith("warranty_ok|") or data.startswith("warranty_no|"):
+        if user_id not in ADMIN_IDS:
+            return
+        is_ok = data.startswith("warranty_ok|")
+        oid = int(data.split("|", 1)[1])
+        new_status = "RESOLVED" if is_ok else "REJECTED"
+        with get_db() as conn:
+            claim = conn.execute("SELECT * FROM warranty_claims WHERE order_id = ?", (oid,)).fetchone()
+            if not claim or claim["status"] != "PENDING":
+                await query.answer("Yêu cầu bảo hành này đã được xử lý rồi!", show_alert=True)
+                return
+            conn.execute("UPDATE warranty_claims SET status = ? WHERE order_id = ?", (new_status, oid))
+        target_uid = int(claim["user_id"])
+        status_label = "✅ ĐÃ XỬ LÝ BẢO HÀNH" if is_ok else "❌ TỪ CHỐI BẢO HÀNH"
+        try:
+            await query.edit_message_text(
+                text=f"{status_label} — Đơn <b>#{oid}</b>\n👤 Khách: <code>{target_uid}</code>\n📝 Lý do: <i>{html.escape(claim['reason'])}</i>",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        cust_msg = (
+            f"✅ <b>Yêu cầu bảo hành đơn #{oid} đã được Admin xử lý!</b>\nKiểm tra tin nhắn riêng từ {html.escape(SUPPORT_ADMIN)} hoặc liên hệ Zalo <code>{SUPPORT_ZALO}</code> nếu cần thêm."
+            if is_ok
+            else f"❌ <b>Yêu cầu bảo hành đơn #{oid} không đủ điều kiện bảo hành.</b>\nNếu có thắc mắc, liên hệ {html.escape(SUPPORT_ADMIN)} (Zalo <code>{SUPPORT_ZALO}</code>)."
+        )
+        try:
+            await context.bot.send_message(chat_id=target_uid, text=cust_msg, parse_mode="HTML")
+        except Exception:
+            pass
+
+    elif data == "admin_stats":
+        if user_id not in ADMIN_IDS:
+            return
+        await safe_edit_or_send(
+            update,
+            context,
+            build_stats_report(),
+            InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🔄 Làm mới", callback_data="admin_stats"),
+                        InlineKeyboardButton("🛠 Quản trị", callback_data="admin_panel"),
+                    ],
+                    [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+                ]
+            ),
+        )
+
     elif data == "send_bill":
         context.user_data["awaiting_bill"] = True
         text = (
@@ -1662,6 +2004,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             note=f"Admin {user_id} duyệt bill #{req_id}",
         )
         new_bal = get_user_balance(target_uid)
+        await try_reward_referrer(context.bot, target_uid, amt)
 
         try:
             await query.edit_message_caption(
@@ -2104,6 +2447,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• <code>/xoama CODE</code> — Xoá mã giảm giá\n"
             f"• <code>/setvideo</code> — Gửi video hướng dẫn đăng nhập cho khách\n"
             f"• <code>/xoavideo</code> — Xoá video hướng dẫn đăng nhập\n"
+            f"• <code>/thongke</code> — Báo cáo doanh thu, top SP & top khách\n"
             f"• <i>Hoặc gửi thẳng file <code>.txt</code> vào chat để nhập kho (khỏi sửa GitHub)</i>"
         )
         await safe_edit_or_send(
@@ -2113,9 +2457,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardMarkup(
                 [
                     [
+                        InlineKeyboardButton("📊 Thống kê", callback_data="admin_stats"),
                         InlineKeyboardButton("📦 Acc đã bán", callback_data="admin_sold"),
-                        InlineKeyboardButton("🔄 Làm mới", callback_data="admin_panel"),
                     ],
+                    [InlineKeyboardButton("🔄 Làm mới", callback_data="admin_panel")],
                     [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
                 ]
             ),
@@ -2648,6 +2993,7 @@ async def admin_approve_bill(update: Update, context: ContextTypes.DEFAULT_TYPE)
         note=f"Admin {update.effective_user.id} duyệt bill #{req_id}",
     )
     new_bal = get_user_balance(target_uid)
+    await try_reward_referrer(context.bot, target_uid, amount)
 
     await update.message.reply_text(
         f"✅ <b>Đã duyệt bill #{req_id}</b>\n"
@@ -2867,6 +3213,67 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    w_oid = context.user_data.get("awaiting_warranty_oid")
+    if w_oid:
+        msg = update.effective_message
+        user = update.effective_user
+        reason = (msg.text or "").strip()[:300]
+        if not reason:
+            await msg.reply_text("❌ Vui lòng nhập mô tả lỗi để Admin kiểm tra.")
+            return
+        context.user_data.pop("awaiting_warranty_oid", None)
+        with get_db() as conn:
+            order = conn.execute(
+                "SELECT * FROM orders WHERE id = ? AND user_id = ?", (int(w_oid), user.id)
+            ).fetchone()
+            if not order:
+                await msg.reply_text("❌ Không tìm thấy đơn hàng này.")
+                return
+            try:
+                conn.execute(
+                    "INSERT INTO warranty_claims (order_id, user_id, reason, status) VALUES (?, ?, ?, 'PENDING')",
+                    (int(w_oid), user.id, reason),
+                )
+            except sqlite3.IntegrityError:
+                await msg.reply_text(f"ℹ️ Đơn #{w_oid} đã được gửi bảo hành trước đó rồi.")
+                return
+
+        await msg.reply_text(
+            f"✅ <b>Đã gửi yêu cầu bảo hành đơn #{w_oid}!</b>\n"
+            f"Admin sẽ kiểm tra và phản hồi sớm nhất (hoặc liên hệ {html.escape(SUPPORT_ADMIN)} / Zalo <code>{SUPPORT_ZALO}</code>).",
+            parse_mode="HTML",
+            reply_markup=home_keyboard(user.id),
+        )
+        admin_w_msg = (
+            f"🛠 <b>YÊU CẦU BẢO HÀNH ĐƠN #{w_oid}</b>\n\n"
+            f"<blockquote>"
+            f"👤 Khách: <b>{html.escape(user.full_name or 'Người dùng')}</b> (<code>{user.id}</code>)\n"
+            f"📌 Sản phẩm: <b>{html.escape(order['product_name'])}</b> ({fmt_vnd(order['price'])})\n"
+            f"🕒 Mua lúc: <i>{order['created_at']}</i>\n"
+            f"📝 Lỗi khách báo: <b>{html.escape(reason)}</b>"
+            f"</blockquote>\n"
+            f"🔑 Acc đơn #{w_oid}:\n<pre>{html.escape(order['account_info'])}</pre>"
+        )
+        admin_w_kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("✅ Đã xử lý", callback_data=f"warranty_ok|{w_oid}"),
+                    InlineKeyboardButton("❌ Từ chối", callback_data=f"warranty_no|{w_oid}"),
+                ]
+            ]
+        )
+        for admin_id in ADMIN_IDS:
+            try:
+                await context.bot.send_message(
+                    chat_id=admin_id,
+                    text=admin_w_msg,
+                    parse_mode="HTML",
+                    reply_markup=admin_w_kb,
+                )
+            except Exception:
+                pass
+        return
+
     if context.user_data.get("awaiting_2fa_key"):
         msg = update.effective_message
         secret = extract_2fa_secret(msg.text or "")
@@ -3251,6 +3658,18 @@ async def cmd_get_2fa(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def admin_stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    await update.message.reply_text(
+        build_stats_report(),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🔄 Làm mới", callback_data="admin_stats")]]
+        ),
+    )
+
+
 # ----------------- SEPAY WEBHOOK SERVER ----------------- #
 def extract_user_id(content: str) -> Optional[int]:
     # Ưu tiên mẫu nội dung mới: NAP123456789
@@ -3358,6 +3777,7 @@ async def handle_sepay_webhook(request: web.Request):
             return web.json_response({"status": "duplicate_ignored"}, status=200)
 
         new_balance = get_user_balance(target_user_id)
+        await try_reward_referrer(request.app["bot"], target_user_id, amount)
         logger.info(f"AUTO CỘNG TIỀN OK: user={target_user_id} +{amount}đ -> {new_balance}đ")
         bot = request.app["bot"]
 
@@ -3451,6 +3871,7 @@ async def main():
     app.add_handler(CommandHandler("setvideo", admin_set_video_cmd))
     app.add_handler(CommandHandler("xoavideo", admin_delete_video_cmd))
     app.add_handler(CommandHandler("2fa", cmd_get_2fa))
+    app.add_handler(CommandHandler("thongke", admin_stats_cmd))
     app.add_handler(MessageHandler(filters.VIDEO, handle_guide_video))
     app.add_handler(MessageHandler(filters.PHOTO, handle_bill_photo))
     app.add_handler(CallbackQueryHandler(button_handler))
