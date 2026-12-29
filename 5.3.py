@@ -55,7 +55,7 @@ DB_PATH = os.getenv(
 DEFAULT_PRICE = 7000
 REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
 REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
-REFERRAL_PERCENT = 5  # % hoa hồng thưởng giới thiệu khi bạn mới nạp tiền lần đầu (vd: 5 = 5%)
+REFERRAL_PERCENT = 10  # % hoa hồng thưởng giới thiệu khi bạn mới nạp tiền lần đầu (vd: 5 = 5%)
 LOW_STOCK_THRESHOLD = 2  # Ngưỡng cảnh báo sắp hết hàng cho Admin
 WARRANTY_HOURS = 10  # Thời hạn bảo hành đơn hàng (giờ)
 
