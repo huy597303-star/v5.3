@@ -1078,7 +1078,7 @@ def build_recharge_view(user_id: int, amount: int = 0):
     memo = f"NAP{user_id}"
     balance = get_user_balance(user_id)
     qr_url = (
-        f"https://img.vietqr.io/image/{BANK_CODE}-{BANK_ACCOUNT_NO}-compact2.png"
+        f"https://img.vietqr.io/image/{BANK_CODE}-{BANK_ACCOUNT_NO}-qr_only.png"
         f"?addInfo={quote(memo)}&accountName={quote(BANK_ACCOUNT_NAME)}"
     )
     if amount > 0:
@@ -1274,10 +1274,10 @@ async def fetch_qr_candidates(user_id: int, amount: int, bank: Optional[dict] = 
 
     emv_payload = build_vietqr_payload(bank_bin, acc_no, amount, memo)
     urls = [
-        (f"{b_code}_vietqr", f"https://img.vietqr.io/image/{b_code}-{acc_no}-compact2.png?addInfo={quote(memo)}&accountName={quote(acc_name)}{amt_param}"),
-        (f"{b_code}_bin", f"https://img.vietqr.io/image/{bank_bin}-{acc_no}-compact2.png?addInfo={quote(memo)}&accountName={quote(acc_name)}{amt_param}"),
-        ("qrserver_emv", f"https://api.qrserver.com/v1/create-qr-code/?format=png&size=500x500&margin=20&data={quote(emv_payload)}"),
-        ("quickchart_emv", f"https://quickchart.io/qr?format=png&size=500&margin=2&text={quote(emv_payload)}"),
+        (f"{b_code}_vietqr", f"https://img.vietqr.io/image/{b_code}-{acc_no}-qr_only.png?addInfo={quote(memo)}&accountName={quote(acc_name)}{amt_param}"),
+        (f"{b_code}_bin", f"https://img.vietqr.io/image/{bank_bin}-{acc_no}-qr_only.png?addInfo={quote(memo)}&accountName={quote(acc_name)}{amt_param}"),
+        ("qrserver_emv", f"https://api.qrserver.com/v1/create-qr-code/?format=png&size=280x280&margin=12&data={quote(emv_payload)}"),
+        ("quickchart_emv", f"https://quickchart.io/qr?format=png&size=280&margin=1&text={quote(emv_payload)}"),
     ]
 
     results = []
