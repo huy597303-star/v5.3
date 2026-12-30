@@ -2950,11 +2950,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ----------------- ADMIN COMMANDS ----------------- #
-def import_accounts_from_text(text_content: str) -> tuple:
+def import_accounts_from_text(text_content: str, allow_sold: bool = False) -> tuple:
     """
     Nhập tài khoản từ văn bản:
     - Tự xoá nhãn thừa ('TÀI KHOẢN:', 'MẬT KHẨU:', '2FA:').
-    - Chống trùng xuyên suốt mọi tên sản phẩm & định dạng (cả AVAILABLE lẫn SOLD).
+    - Mặc định (allow_sold=False): chống trùng cả AVAILABLE, SOLD và lịch sử orders.
+    - Khi allow_sold=True (/readd hoặc /themacc force): chỉ chống trùng với acc đang AVAILABLE,
+      cho phép nhập lại acc đã từng bán (vd: acc admin mua để test).
     """
     added = 0
     skipped = 0
@@ -2962,10 +2964,14 @@ def import_accounts_from_text(text_content: str) -> tuple:
     with get_db() as conn:
         cursor = conn.cursor()
         existing_keys = set()
-        for r in cursor.execute("SELECT account_info FROM accounts").fetchall():
-            existing_keys.add(canonical_account_key(r["account_info"]))
-        for r in cursor.execute("SELECT account_info FROM orders").fetchall():
-            existing_keys.add(canonical_account_key(r["account_info"]))
+        if allow_sold:
+            for r in cursor.execute("SELECT account_info FROM accounts WHERE status = 'AVAILABLE'").fetchall():
+                existing_keys.add(canonical_account_key(r["account_info"]))
+        else:
+            for r in cursor.execute("SELECT account_info FROM accounts").fetchall():
+                existing_keys.add(canonical_account_key(r["account_info"]))
+            for r in cursor.execute("SELECT account_info FROM orders").fetchall():
+                existing_keys.add(canonical_account_key(r["account_info"]))
 
         for line in text_content.splitlines():
             line = line.strip()
@@ -3084,14 +3090,24 @@ async def admin_add_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     raw_msg = (update.message.text or "").strip()
-    # Giữ nguyên xuống dòng từ tin nhắn gốc, tách tiền tố /themacc trên từng dòng nếu có
+    first_line = raw_msg.splitlines()[0].strip() if raw_msg else ""
+    allow_sold = bool(
+        re.match(r"^/(?:readd|themaccforce|themacc_force)(?:@\w+)?\b", first_line, flags=re.IGNORECASE)
+        or re.match(r"^/themacc(?:@\w+)?\s+force\b", first_line, flags=re.IGNORECASE)
+    )
+
+    # Giữ nguyên xuống dòng từ tin nhắn gốc, tách tiền tố lệnh trên từng dòng nếu có
     cleaned_lines = []
     for line in raw_msg.splitlines():
         s = line.strip()
         if not s:
             continue
-        if s.lower().startswith("/themacc"):
-            s = re.sub(r"^/themacc(?:@\w+)?\s*", "", s, flags=re.IGNORECASE).strip()
+        s = re.sub(
+            r"^/(?:themaccforce|themacc_force|readd|themacc)(?:@\w+)?(?:\s+force\b)?\s*",
+            "",
+            s,
+            flags=re.IGNORECASE,
+        ).strip()
         if s and "|" in s:
             cleaned_lines.append(s)
 
@@ -3099,7 +3115,8 @@ async def admin_add_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "❌ Sai cú pháp! Dùng 1 hoặc nhiều dòng:\n"
             "<code>/themacc Tên sản phẩm | Thông_tin_acc</code>\n\n"
-            "💡 <i>Có thể dán nhiều dòng cùng lúc ngay sau <code>/themacc</code>, bot tự lọc trùng!</i>",
+            "💡 <i>Có thể dán nhiều dòng cùng lúc ngay sau <code>/themacc</code> (tự lọc trùng cả đã bán).</i>\n"
+            "♻️ <i>Muốn nhập lại acc đã bán (vd: acc mua test): dùng <code>/readd</code> hoặc <code>/themacc force</code>.</i>",
             parse_mode="HTML",
         )
         return
@@ -3115,7 +3132,11 @@ async def admin_add_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         c_key = canonical_account_key(account_info)
         with get_db() as conn:
-            for r in conn.execute("SELECT status, account_info FROM accounts").fetchall():
+            if allow_sold:
+                rows = conn.execute("SELECT status, account_info FROM accounts WHERE status = 'AVAILABLE'").fetchall()
+            else:
+                rows = conn.execute("SELECT status, account_info FROM accounts").fetchall()
+            for r in rows:
                 if canonical_account_key(r["account_info"]) == c_key:
                     await update.message.reply_text(
                         f"⚠️ <b>Tài khoản đã tồn tại trong kho ({r['status']})!</b>\n"
@@ -3123,21 +3144,24 @@ async def admin_add_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         parse_mode="HTML",
                     )
                     return
-            for r in conn.execute("SELECT account_info FROM orders").fetchall():
-                if canonical_account_key(r["account_info"]) == c_key:
-                    await update.message.reply_text(
-                        f"⚠️ <b>Tài khoản đã từng bán (trong lịch sử đơn)!</b>\n"
-                        f"Không thêm lại để tránh trùng / thất thoát acc: <code>{html.escape(c_key)}</code>",
-                        parse_mode="HTML",
-                    )
-                    return
+            if not allow_sold:
+                for r in conn.execute("SELECT account_info FROM orders").fetchall():
+                    if canonical_account_key(r["account_info"]) == c_key:
+                        await update.message.reply_text(
+                            f"⚠️ <b>Tài khoản đã từng bán (trong lịch sử đơn)!</b>\n"
+                            f"Nếu đây là acc bạn mua test và muốn nạp lại kho, dùng: <code>/readd</code> hoặc <code>/themacc force</code>\n"
+                            f"Mã: <code>{html.escape(c_key)}</code>",
+                            parse_mode="HTML",
+                        )
+                        return
             conn.execute(
                 "INSERT INTO accounts (product_name, account_info, status) VALUES (?, ?, 'AVAILABLE')",
                 (product_name, account_info),
             )
 
+        mode_note = " <i>(nạp lại kho - bỏ qua lịch sử đã bán)</i>" if allow_sold else ""
         await update.message.reply_text(
-            f"✅ <b>Thêm tài khoản thành công!</b>\n\n"
+            f"✅ <b>Thêm tài khoản thành công!</b>{mode_note}\n\n"
             f"📌 <b>Sản phẩm:</b> {html.escape(product_name)}\n"
             f"📋 <b>Thông tin:</b> <code>{html.escape(account_info)}</code>",
             parse_mode="HTML",
@@ -3145,16 +3169,22 @@ async def admin_add_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # Trường hợp dán nhiều dòng cùng lúc (import hàng loạt qua chat)
-    added, skipped, added_by_product = import_accounts_from_text("\n".join(cleaned_lines))
+    added, skipped, added_by_product = import_accounts_from_text("\n".join(cleaned_lines), allow_sold=allow_sold)
     detail_lines = [
         f"• <b>{html.escape(p)}</b>: +{cnt} acc"
         for p, cnt in added_by_product.items()
     ]
     detail_text = ("\n" + "\n".join(detail_lines)) if detail_lines else ""
+    if allow_sold:
+        title = "♻️ <b>Nạp lại acc (cho phép acc đã bán) hoàn tất!</b>"
+        skip_label = "Tự bỏ qua (đang có sẵn AVAILABLE)"
+    else:
+        title = "✅ <b>Import hàng loạt qua chat hoàn tất!</b>"
+        skip_label = "Tự bỏ qua (trùng / đã bán)"
     await update.message.reply_text(
-        f"✅ <b>Import hàng loạt qua chat hoàn tất!</b>\n"
+        f"{title}\n"
         f"➕ Đã thêm mới: <b>{added}</b> tài khoản\n"
-        f"⏭ Tự bỏ qua (trùng / đã bán): <b>{skipped}</b>{detail_text}",
+        f"⏭ {skip_label}: <b>{skipped}</b>{detail_text}",
         parse_mode="HTML",
     )
 
@@ -4539,6 +4569,9 @@ async def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("import", admin_import_file))
     app.add_handler(CommandHandler("themacc", admin_add_account))
+    app.add_handler(CommandHandler("readd", admin_add_account))
+    app.add_handler(CommandHandler("themaccforce", admin_add_account))
+    app.add_handler(CommandHandler("themacc_force", admin_add_account))
     app.add_handler(CommandHandler("setgia", admin_set_price))
     app.add_handler(CommandHandler("cong", admin_add_money))
     app.add_handler(CommandHandler("tru", admin_subtract_money))
