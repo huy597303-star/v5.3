@@ -1076,6 +1076,7 @@ async def safe_edit_or_send(
 
 def build_recharge_view(user_id: int, amount: int = 0):
     memo = f"NAP{user_id}"
+    balance = get_user_balance(user_id)
     qr_url = (
         f"https://img.vietqr.io/image/{BANK_CODE}-{BANK_ACCOUNT_NO}-compact2.png"
         f"?addInfo={quote(memo)}&accountName={quote(BANK_ACCOUNT_NAME)}"
@@ -1083,51 +1084,133 @@ def build_recharge_view(user_id: int, amount: int = 0):
     if amount > 0:
         qr_url += f"&amount={amount}"
 
-    amount_line = (
-        f"💵 <b>Số tiền:</b> <code>{fmt_vnd(amount)}</code>\n"
-        if amount > 0
-        else "💵 <b>Số tiền:</b> <i>Tuỳ ý (chọn mức bên dưới để gắn sẵn vào QR)</i>\n"
-    )
-    bank_blocks = []
-    for idx, b in enumerate(BANK_ACCOUNTS, start=1):
-        bank_blocks.append(
+    if amount > 0:
+        amount_line = f"💵 <b>Số tiền:</b> <code>{fmt_vnd(amount)}</code>\n"
+    else:
+        amount_line = "💵 <b>Số tiền:</b> <i>Tuỳ ý (chọn mức bên dưới để tạo QR gắn sẵn)</i>\n"
+
+    if len(BANK_ACCOUNTS) == 1:
+        b = BANK_ACCOUNTS[0]
+        banks_text = (
+            f"🏦 <b>Ngân hàng:</b> {html.escape(b['display_name'])}\n"
+            f"💳 <b>STK:</b> <code>{b['account_no']}</code>\n"
+            f"👤 <b>Chủ TK:</b> {html.escape(b['account_name'])}"
+        )
+    else:
+        bank_blocks = [
             f"<b>{idx}. {html.escape(b['display_name'])}</b>\n"
             f"   💳 STK: <code>{b['account_no']}</code>\n"
             f"   👤 Chủ TK: {html.escape(b['account_name'])}"
-        )
-    banks_text = "\n\n".join(bank_blocks)
+            for idx, b in enumerate(BANK_ACCOUNTS, start=1)
+        ]
+        banks_text = "\n\n".join(bank_blocks)
 
     caption = (
-        f"💰 <b>THÔNG TIN CHUYỂN KHOẢN</b>\n\n"
+        f"💳 <b>NẠP TIỀN TỰ ĐỘNG 24/7</b>\n"
+        f"👛 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n\n"
         f"<blockquote>"
-        f"{banks_text}\n\n"
+        f"{banks_text}\n"
         f"{amount_line}"
         f"📝 <b>Nội dung (bắt buộc):</b> <code>{memo}</code>"
         f"</blockquote>\n\n"
-        f"⚡ <i>Quét mã VietQR phía trên hoặc chạm vào STK / nội dung để sao chép.\n"
-        f"Hệ thống cộng tiền tự động 24/7 sau 5–30 giây.</i>"
+        f"1️⃣ Quét mã VietQR hoặc chạm vào STK / nội dung để copy\n"
+        f"2️⃣ Chuyển <b>đúng nội dung</b> để hệ thống khớp tự động\n"
+        f"3️⃣ Chờ 5–30 giây • Chưa cộng hãy bấm <b>Gửi bill</b>"
     )
+
+    def _amt_btn(val: int, label: str):
+        mark = "✅ " if amount == val else ""
+        return InlineKeyboardButton(f"{mark}{label}", callback_data=f"qr_amt|{val}")
+
+    presets = (5000, 10000, 20000, 50000, 100000, 200000, 500000)
+    custom_mark = "✅ " if amount > 0 and amount not in presets else "✏️ "
+
     keyboard = [
         [
-            InlineKeyboardButton("5k", callback_data="qr_amt|5000"),
-            InlineKeyboardButton("10k", callback_data="qr_amt|10000"),
-            InlineKeyboardButton("20k", callback_data="qr_amt|20000"),
-            InlineKeyboardButton("50k", callback_data="qr_amt|50000"),
+            _amt_btn(5000, "5k"),
+            _amt_btn(10000, "10k"),
+            _amt_btn(20000, "20k"),
+            _amt_btn(50000, "50k"),
         ],
         [
-            InlineKeyboardButton("100k", callback_data="qr_amt|100000"),
-            InlineKeyboardButton("200k", callback_data="qr_amt|200000"),
-            InlineKeyboardButton("500k", callback_data="qr_amt|500000"),
+            _amt_btn(100000, "100k"),
+            _amt_btn(200000, "200k"),
+            _amt_btn(500000, "500k"),
+            InlineKeyboardButton(f"{custom_mark}Khác", callback_data="qr_custom"),
         ],
         [
-            InlineKeyboardButton("🧾 Đã chuyển khoản (Gửi bill)", callback_data="send_bill"),
+            InlineKeyboardButton("🧾 Đã CK / Gửi bill", callback_data="send_bill"),
+            InlineKeyboardButton("🔄 Làm mới số dư", callback_data="check_balance"),
         ],
         [
-            InlineKeyboardButton("🔄 Kiểm tra số dư", callback_data="check_balance"),
+            InlineKeyboardButton("📜 Lịch sử nạp", callback_data="history_tx"),
             InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
         ],
     ]
     return qr_url, caption, InlineKeyboardMarkup(keyboard)
+
+
+async def send_recharge_screen(context: ContextTypes.DEFAULT_TYPE, user_id: int, amount: int = 0, old_msg=None) -> bool:
+    qr_url, caption, markup = build_recharge_view(user_id, amount)
+    try:
+        await context.bot.send_chat_action(chat_id=user_id, action="upload_photo")
+    except Exception:
+        pass
+
+    media_group = []
+    for bank in BANK_ACCOUNTS:
+        cands = await fetch_qr_candidates(user_id, amount, bank)
+        if cands:
+            _label, ext, qr_bytes = cands[0]
+            photo_file = io.BytesIO(qr_bytes)
+            photo_file.name = f"vietqr_{bank['code']}_{user_id}_{amount}.{ext}"
+            img_caption = (
+                f"🏦 {bank['display_name']} — <code>{bank['account_no']}</code> "
+                f"({html.escape(bank['account_name'])})"
+            )
+            media_group.append(
+                InputMediaPhoto(
+                    media=photo_file,
+                    caption=img_caption,
+                    parse_mode="HTML",
+                )
+            )
+
+    sent = False
+    if len(media_group) >= 2:
+        try:
+            sent_msgs = await context.bot.send_media_group(chat_id=user_id, media=media_group)
+            context.user_data["qr_msg_ids"] = [m.message_id for m in sent_msgs]
+            await context.bot.send_message(
+                chat_id=user_id,
+                text=caption,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+            sent = True
+        except Exception as e:
+            logger.error(f"Lỗi send_media_group (2 QR): {e}")
+
+    if not sent and len(media_group) == 1:
+        try:
+            sent_photo = await context.bot.send_photo(
+                chat_id=user_id,
+                photo=media_group[0].media,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=markup,
+            )
+            context.user_data["qr_msg_ids"] = [sent_photo.message_id]
+            sent = True
+        except Exception as e:
+            logger.error(f"Lỗi send_photo fallback (1 QR): {e}")
+
+    if sent and old_msg is not None:
+        try:
+            await old_msg.delete()
+        except Exception:
+            pass
+    return sent
 
 
 def _tlv(tag: str, value: str) -> str:
@@ -1282,6 +1365,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "send_bill",
         "cancel_bill",
         "recharge",
+        "qr_custom",
     ) or data.startswith("qr_amt|"):
         await clear_qr_messages(context, user_id)
 
@@ -1289,6 +1373,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("awaiting_2fa_key", None)
         context.user_data.pop("awaiting_warranty_oid", None)
         context.user_data.pop("awaiting_check_live", None)
+        context.user_data.pop("awaiting_recharge_amount", None)
         ensure_user(user_id, user.full_name)
         await safe_edit_or_send(
             update, context, home_text(user.first_name, user_id), home_keyboard(user_id)
@@ -1797,73 +1882,30 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     pass
 
     elif data == "recharge" or data.startswith("qr_amt|"):
+        context.user_data.pop("awaiting_recharge_amount", None)
         amount = 0
         if data.startswith("qr_amt|"):
             try:
                 amount = max(0, int(data.split("|", 1)[1]))
             except ValueError:
                 amount = 0
-        qr_url, caption, markup = build_recharge_view(user_id, amount)
-        try:
-            await context.bot.send_chat_action(chat_id=user_id, action="upload_photo")
-        except Exception:
-            pass
-
-        media_group = []
-        for idx, bank in enumerate(BANK_ACCOUNTS):
-            cands = await fetch_qr_candidates(user_id, amount, bank)
-            if cands:
-                label, ext, qr_bytes = cands[0]
-                photo_file = io.BytesIO(qr_bytes)
-                photo_file.name = f"vietqr_{bank['code']}_{user_id}_{amount}.{ext}"
-                img_caption = (
-                    f"🏦 {bank['display_name']} — <code>{bank['account_no']}</code> "
-                    f"({html.escape(bank['account_name'])})"
-                )
-                media_group.append(
-                    InputMediaPhoto(
-                        media=photo_file,
-                        caption=img_caption,
-                        parse_mode="HTML",
-                    )
-                )
-
-        sent = False
-        if len(media_group) >= 2:
-            try:
-                sent_msgs = await context.bot.send_media_group(chat_id=user_id, media=media_group)
-                context.user_data["qr_msg_ids"] = [m.message_id for m in sent_msgs]
-                await context.bot.send_message(
-                    chat_id=user_id,
-                    text=caption,
-                    parse_mode="HTML",
-                    reply_markup=markup,
-                )
-                sent = True
-            except Exception as e:
-                logger.error(f"Lỗi send_media_group (2 QR): {e}")
-
-        if not sent and len(media_group) == 1:
-            try:
-                await context.bot.send_photo(
-                    chat_id=user_id,
-                    photo=media_group[0].media,
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=markup,
-                )
-                sent = True
-            except Exception as e:
-                logger.error(f"Lỗi send_photo fallback (1 QR): {e}")
-
-        if sent:
-            if query.message:
-                try:
-                    await query.message.delete()
-                except Exception:
-                    pass
-        else:
+        sent = await send_recharge_screen(context, user_id, amount, old_msg=query.message)
+        if not sent:
+            _qr_url, caption, markup = build_recharge_view(user_id, amount)
             await safe_edit_or_send(update, context, caption, markup)
+
+    elif data == "qr_custom":
+        context.user_data["awaiting_recharge_amount"] = True
+        prompt_text = (
+            "✏️ <b>NHẬP SỐ TIỀN MUỐN NẠP</b>\n\n"
+            "Gửi số tiền bạn muốn gắn sẵn vào mã VietQR (tối thiểu <b>1.000đ</b>).\n"
+            "Ví dụ: <code>15k</code>, <code>25000</code> hoặc <code>100.000</code>"
+        )
+        prompt_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔙 Quay lại QR", callback_data="recharge")],
+            [InlineKeyboardButton("❌ Huỷ", callback_data="home")],
+        ])
+        await safe_edit_or_send(update, context, prompt_text, prompt_kb)
 
     elif data == "check_balance":
         balance = get_user_balance(user_id)
@@ -3815,6 +3857,29 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get("awaiting_recharge_amount"):
+        msg = update.effective_message
+        user_id = update.effective_user.id
+        amt = parse_vnd_input((msg.text or "").strip())
+        if amt is None or amt < 1000 or amt > 50_000_000:
+            await msg.reply_text(
+                "❌ Số tiền không hợp lệ! Vui lòng nhập từ <b>1.000đ</b> đến <b>50.000.000đ</b>.\n"
+                "Ví dụ: <code>15k</code>, <code>25000</code>, <code>100.000</code>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 Quay lại QR", callback_data="recharge")],
+                    [InlineKeyboardButton("❌ Huỷ", callback_data="home")],
+                ]),
+            )
+            return
+        context.user_data.pop("awaiting_recharge_amount", None)
+        await clear_qr_messages(context, user_id)
+        sent = await send_recharge_screen(context, user_id, amt)
+        if not sent:
+            _qr_url, caption, markup = build_recharge_view(user_id, amt)
+            await msg.reply_text(caption, parse_mode="HTML", reply_markup=markup)
+        return
+
     if context.user_data.get("awaiting_check_live"):
         msg = update.effective_message
         raw_lines = [ln.strip() for ln in (msg.text or "").splitlines() if ln.strip()]
