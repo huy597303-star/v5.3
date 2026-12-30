@@ -59,6 +59,16 @@ AUTO_CHECK_INTERVAL_SEC = 30 * 60  # Tự động kiểm tra live/die kho FB m�
 LOW_STOCK_THRESHOLD = 2  # Ngưỡng cảnh báo sắp hết hàng cho Admin
 WARRANTY_HOURS = 10  # Thời hạn bảo hành đơn hàng (giờ)
 
+# Danh sách gói thuê tool (có thể thêm nhiều gói sau này)
+TOOL_RENT_ITEMS = [
+    {
+        "code": "reg_fb",
+        "name": "Tool Reg FB",
+        "price": 250000,
+        "duration": "1 tháng",
+    },
+]
+
 # Thông tin ngân hàng & VietQR
 # Danh sách ngân hàng nhận tiền (TPBank)
 BANK_ACCOUNTS = [
@@ -1009,6 +1019,7 @@ def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
         ],
         [
+            InlineKeyboardButton("🧰 Thuê Tool", callback_data="rent_tool"),
             InlineKeyboardButton("💬 Hỗ trợ", callback_data="support"),
         ],
     ]
@@ -1347,6 +1358,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "history_tx",
         "support",
         "reg_fb",
+        "rent_tool",
         "guide",
         "get_2fa",
                 "admin_stats",
@@ -2589,6 +2601,145 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception:
             pass
+
+    elif data == "rent_tool":
+        balance = get_user_balance(user_id)
+        item_lines = []
+        kb = []
+        for it in TOOL_RENT_ITEMS:
+            item_lines.append(
+                f"• <b>{html.escape(it['name'])}</b> — <b>{fmt_vnd(it['price'])}</b> / {html.escape(it['duration'])}"
+            )
+            kb.append([
+                InlineKeyboardButton(
+                    f"🛒 Thuê {it['name']} ({fmt_vnd(it['price'])}/{it['duration']})",
+                    callback_data=f"rent_confirm|{it['code']}",
+                )
+            ])
+        kb.append([
+            InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
+            InlineKeyboardButton("💬 Hỗ trợ", callback_data="support"),
+        ])
+        kb.append([InlineKeyboardButton("🔙 Trang chủ", callback_data="home")])
+        text = (
+            f"🧰 <b>DỊCH VỤ THUÊ TOOL</b>\n"
+            f"👛 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n\n"
+            f"<blockquote>" + "\n".join(item_lines) + f"</blockquote>\n\n"
+            f"<i>Chọn gói bên dưới để thanh toán qua số dư bot. Admin {SUPPORT_ADMIN} sẽ bàn giao tool & hướng dẫn kích hoạt ngay sau khi đặt.</i>"
+        )
+        await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(kb))
+
+    elif data.startswith("rent_confirm|"):
+        code = data.split("|", 1)[1]
+        item = next((x for x in TOOL_RENT_ITEMS if x["code"] == code), None)
+        if not item:
+            await safe_edit_or_send(
+                update,
+                context,
+                "❌ Không tìm thấy gói thuê tool này!",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Quay lại", callback_data="rent_tool")]]),
+            )
+            return
+        balance = get_user_balance(user_id)
+        price = item["price"]
+        if balance >= price:
+            after_txt = f"💳 Số dư sau thanh toán: <b>{fmt_vnd(balance - price)}</b>"
+            kb = [
+                [InlineKeyboardButton("✅ Xác nhận thuê", callback_data=f"rent_buy|{code}")],
+                [InlineKeyboardButton("🔙 Quay lại", callback_data="rent_tool")],
+            ]
+        else:
+            need = price - balance
+            after_txt = f"⚠️ Thiếu <b>{fmt_vnd(need)}</b> — vui lòng nạp thêm tiền."
+            kb = [
+                [InlineKeyboardButton("💵 Nạp tiền ngay", callback_data="recharge")],
+                [InlineKeyboardButton("🔙 Quay lại", callback_data="rent_tool")],
+            ]
+        text = (
+            f"🧰 <b>XÁC NHẬN THUÊ TOOL</b>\n\n"
+            f"<blockquote>"
+            f"📌 <b>Gói:</b> {html.escape(item['name'])}\n"
+            f"⏳ <b>Thời hạn:</b> {html.escape(item['duration'])}\n"
+            f"💵 <b>Giá thuê:</b> <b>{fmt_vnd(price)}</b>\n"
+            f"👛 <b>Số dư hiện tại:</b> {fmt_vnd(balance)}\n"
+            f"{after_txt}"
+            f"</blockquote>"
+        )
+        await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(kb))
+
+    elif data.startswith("rent_buy|"):
+        code = data.split("|", 1)[1]
+        item = next((x for x in TOOL_RENT_ITEMS if x["code"] == code), None)
+        if not item:
+            await safe_edit_or_send(
+                update,
+                context,
+                "❌ Không tìm thấy gói thuê tool này!",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Quay lại", callback_data="rent_tool")]]),
+            )
+            return
+        price = item["price"]
+        with get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            cur_bal = int(row["balance"]) if row else 0
+            if cur_bal < price:
+                conn.execute("ROLLBACK")
+                await safe_edit_or_send(
+                    update,
+                    context,
+                    f"⚠️ Số dư không đủ (còn <b>{fmt_vnd(cur_bal)}</b>, cần <b>{fmt_vnd(price)}</b>). Vui lòng nạp thêm tiền!",
+                    InlineKeyboardMarkup([
+                        [InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge")],
+                        [InlineKeyboardButton("🔙 Quay lại", callback_data="rent_tool")],
+                    ]),
+                )
+                return
+            conn.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (price, user_id))
+            conn.execute(
+                "INSERT INTO transactions (user_id, amount, tx_type, note) VALUES (?, ?, 'RENT_TOOL', ?)",
+                (user_id, -price, f"Thuê {item['name']} ({item['duration']})"),
+            )
+            conn.commit()
+            new_bal = cur_bal - price
+
+        u_name = html.escape(user.full_name or "Khách")
+        u_handle = f"@{user.username}" if user.username else "(chưa có username)"
+        admin_alert = (
+            f"🧰 <b>ĐƠN THUÊ TOOL MỚI!</b>\n\n"
+            f"<blockquote>"
+            f"👤 <b>Khách:</b> {u_name} ({html.escape(u_handle)})\n"
+            f"🆔 <b>ID:</b> <code>{user_id}</code>\n"
+            f"📌 <b>Gói:</b> {html.escape(item['name'])} ({html.escape(item['duration'])})\n"
+            f"💵 <b>Đã thu:</b> <b>{fmt_vnd(price)}</b>"
+            f"</blockquote>\n"
+            f"<i>Vui lòng liên hệ khách để bàn giao key / kích hoạt tool.</i>"
+        )
+        for admin_id in ADMIN_IDS:
+            try:
+                await context.bot.send_message(chat_id=admin_id, text=admin_alert, parse_mode="HTML")
+            except Exception:
+                pass
+
+        done_text = (
+            f"✅ <b>ĐẶT THUÊ TOOL THÀNH CÔNG!</b>\n\n"
+            f"<blockquote>"
+            f"📌 <b>Gói:</b> {html.escape(item['name'])}\n"
+            f"⏳ <b>Thời hạn:</b> {html.escape(item['duration'])}\n"
+            f"💵 <b>Đã thanh toán:</b> {fmt_vnd(price)}\n"
+            f"👛 <b>Số dư còn lại:</b> {fmt_vnd(new_bal)}"
+            f"</blockquote>\n\n"
+            f"📩 Admin <b>{SUPPORT_ADMIN}</b> (Zalo: <code>{SUPPORT_ZALO}</code>) đã nhận được đơn và sẽ bàn giao tool sớm nhất cho bạn."
+        )
+        await safe_edit_or_send(
+            update,
+            context,
+            done_text,
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("💬 Liên hệ Admin", callback_data="support")],
+                [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+            ]),
+        )
 
     elif data == "reg_fb":
         context.user_data["awaiting_reg_qty"] = True
