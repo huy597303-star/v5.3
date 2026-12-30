@@ -1299,7 +1299,7 @@ def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("👤 Tài khoản", callback_data="me"),
-            InlineKeyboardButton("🧑‍💻 Reg FB thuê", callback_data="reg_fb"),
+            InlineKeyboardButton("🧰 Thuê dịch vụ", callback_data="services_menu"),
         ],
         [
             InlineKeyboardButton("🔐 Lấy mã 2FA", callback_data="get_2fa"),
@@ -1307,13 +1307,10 @@ def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("📩 Đọc Mail", callback_data="read_mail"),
-            InlineKeyboardButton("🧰 Thuê Tool", callback_data="rent_tool"),
-        ],
-        [
-            InlineKeyboardButton("📖 Hướng dẫn", callback_data="guide"),
             InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
         ],
         [
+            InlineKeyboardButton("📖 Hướng dẫn", callback_data="guide"),
             InlineKeyboardButton("💬 Hỗ trợ", callback_data="support"),
         ],
     ]
@@ -1652,6 +1649,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "history_tx",
         "support",
         "reg_fb",
+        "services_menu",
         "rent_tool",
         "read_mail",
         "guide",
@@ -2955,6 +2953,28 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 kb,
             )
 
+    elif data == "services_menu":
+        balance = get_user_balance(user_id)
+        text = (
+            f"🧰 <b>THUÊ DỊCH VỤ</b>\n"
+            f"👛 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n\n"
+            f"<blockquote>"
+            f"1️⃣ <b>Reg FB thuê</b> — <b>{fmt_vnd(REG_FB_PRICE)}</b>/acc (tối thiểu {REG_FB_MIN_QTY} acc)\n"
+            f"2️⃣ <b>Thuê Tool</b> — Tool Reg FB <b>250.000đ</b>/tháng"
+            f"</blockquote>\n\n"
+            f"<i>Chọn dịch vụ bạn muốn sử dụng bên dưới:</i>"
+        )
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🧑‍💻 Reg FB thuê", callback_data="reg_fb"),
+                InlineKeyboardButton("🧰 Thuê Tool", callback_data="rent_tool"),
+            ],
+            [
+                InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
+            ],
+        ])
+        await safe_edit_or_send(update, context, text, kb)
+
     elif data == "rent_tool":
         balance = get_user_balance(user_id)
         item_lines = []
@@ -2973,7 +2993,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
             InlineKeyboardButton("💬 Hỗ trợ", callback_data="support"),
         ])
-        kb.append([InlineKeyboardButton("🔙 Trang chủ", callback_data="home")])
+        kb.append([
+            InlineKeyboardButton("🔙 Thuê dịch vụ", callback_data="services_menu"),
+            InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
+        ])
         text = (
             f"🧰 <b>DỊCH VỤ THUÊ TOOL</b>\n"
             f"👛 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n\n"
