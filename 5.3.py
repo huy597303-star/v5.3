@@ -2954,20 +2954,39 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
     elif data == "services_menu":
+        context.user_data["awaiting_reg_qty"] = False
         balance = get_user_balance(user_id)
+        min_total = REG_FB_MIN_QTY * REG_FB_PRICE
+        tool_card_lines = [
+            f"└ <b>{html.escape(it['name'])}</b> — <b>{fmt_vnd(it['price'])}</b> / {html.escape(it['duration'])}"
+            for it in TOOL_RENT_ITEMS
+        ]
+        tool_block = "\n".join(tool_card_lines)
         text = (
-            f"🧰 <b>THUÊ DỊCH VỤ</b>\n"
-            f"👛 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n\n"
+            f"🧰 <b>TRUNG TÂM THUÊ DỊCH VỤ</b>\n"
+            f"👛 Số dư: <b>{fmt_vnd(balance)}</b>\n\n"
             f"<blockquote>"
-            f"1️⃣ <b>Reg FB thuê</b> — <b>{fmt_vnd(REG_FB_PRICE)}</b>/acc (tối thiểu {REG_FB_MIN_QTY} acc)\n"
-            f"2️⃣ <b>Thuê Tool</b> — Tool Reg FB <b>250.000đ</b>/tháng"
+            f"<b>🧑‍💻 REG FB THUÊ</b>\n"
+            f"└ Đơn giá: <b>{fmt_vnd(REG_FB_PRICE)}</b>/acc • Tối thiểu <b>{REG_FB_MIN_QTY} acc</b> ({fmt_vnd(min_total)})\n"
+            f"└ Thời gian trả đơn: <b>24–48 giờ</b>"
+            f"</blockquote>\n"
+            f"<blockquote>"
+            f"<b>🛠 THUÊ TOOL</b>\n"
+            f"{tool_block}\n"
+            f"└ Bàn giao key &amp; hướng dẫn qua Admin <b>{SUPPORT_ADMIN}</b>"
             f"</blockquote>\n\n"
-            f"<i>Chọn dịch vụ bạn muốn sử dụng bên dưới:</i>"
+            f"<i>Chọn dịch vụ bên dưới để xem chi tiết &amp; đặt đơn:</i>"
         )
         kb = InlineKeyboardMarkup([
             [
-                InlineKeyboardButton("🧑‍💻 Reg FB thuê", callback_data="reg_fb"),
-                InlineKeyboardButton("🧰 Thuê Tool", callback_data="rent_tool"),
+                InlineKeyboardButton(f"🧑‍💻 Reg FB thuê ({fmt_vnd(REG_FB_PRICE)}/acc)", callback_data="reg_fb"),
+            ],
+            [
+                InlineKeyboardButton("🛠 Thuê Tool Reg FB (250k/tháng)", callback_data="rent_tool"),
+            ],
+            [
+                InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
+                InlineKeyboardButton("💬 Hỗ trợ", callback_data="support"),
             ],
             [
                 InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
@@ -3137,7 +3156,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context,
             text,
             InlineKeyboardMarkup(
-                [[InlineKeyboardButton("❌ Huỷ", callback_data="reg_cancel_input")]]
+                [
+                    [
+                        InlineKeyboardButton("🔙 Thuê dịch vụ", callback_data="services_menu"),
+                        InlineKeyboardButton("❌ Huỷ", callback_data="reg_cancel_input"),
+                    ]
+                ]
             ),
         )
 
