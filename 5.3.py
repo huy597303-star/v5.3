@@ -1,8 +1,10 @@
 import asyncio
 import base64
 import hashlib
+from datetime import datetime, timedelta, timezone
 import email as email_lib
 from email.header import decode_header
+from email.utils import parsedate_to_datetime
 import hmac
 import imaplib
 import struct
@@ -671,6 +673,33 @@ async def scan_stock_die_accounts(bot, notify_if_clean_admin_id: Optional[int] =
     return len(targets), die_list
 
 
+_VN_TZ = timezone(timedelta(hours=7))
+
+
+def _fmt_mail_time_vn(raw_dt: str) -> str:
+    """Chuyển thời gian mail (ISO UTC từ Graph hoặc RFC 2822 từ IMAP) sang giờ Việt Nam (UTC+7)."""
+    s = (raw_dt or "").strip()
+    if not s:
+        return ""
+    try:
+        # ISO 8601 từ Microsoft Graph: 2026-12-30T14:31:29Z
+        iso = s.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_VN_TZ).strftime("%H:%M:%S • %d/%m/%Y")
+    except Exception:
+        pass
+    try:
+        # RFC 2822 từ IMAP Date header
+        dt = parsedate_to_datetime(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_VN_TZ).strftime("%H:%M:%S • %d/%m/%Y")
+    except Exception:
+        return s[:25]
+
+
 def _decode_mime_str(val: str) -> str:
     if not val:
         return ""
@@ -781,7 +810,7 @@ def _read_imap_xoauth2(email_addr: str, access_token: str, limit: int = 5) -> li
             msgs.append({
                 "sender": sender[:80],
                 "subject": subj[:120],
-                "time": date_str[:25],
+                "time": _fmt_mail_time_vn(date_str),
                 "snippet": body_clean[:180],
                 "code": code,
             })
@@ -833,7 +862,7 @@ async def fetch_hotmail_messages_oauth2(
                                 sender = ((it.get("from") or {}).get("emailAddress") or {}).get("address", "")
                                 subj = (it.get("subject") or "").strip()
                                 preview = re.sub(r"\s+", " ", (it.get("bodyPreview") or "").strip())
-                                rdt = (it.get("receivedDateTime") or "").replace("T", " ").replace("Z", "")[:16]
+                                rdt = _fmt_mail_time_vn(it.get("receivedDateTime") or "")
                                 code = extract_mail_otp(f"{subj} {preview}")
                                 out.append({
                                     "sender": sender[:80],
@@ -872,28 +901,62 @@ async def fetch_hotmail_messages_oauth2(
     return [], last_err or "Không thể đọc hộp thư (token hết hạn hoặc sai định dạng)."
 
 
-def format_mail_results_html(email_addr: str, messages: list) -> str:
+def format_mail_results_html(email_addr: str, messages: list, limit: int = 1) -> str:
     header = f"📩 <b>HỘP THƯ:</b> <code>{html.escape(email_addr)}</code>\n"
     if not messages:
         return (
             f"{header}\n"
             f"<i>📭 Hộp thư trống hoặc chưa có thư mới.</i>\n"
-            f"<i>Bấm <b>🔄 Tải lại hộp thư</b> để kiểm tra lại.</i>"
+            f"<i>Bấm <b>🔄 Tải lại</b> để kiểm tra lại.</i>"
         )
+    shown = messages[:max(1, limit)]
     blocks = [header]
-    for idx, m in enumerate(messages[:5], start=1):
-        code_line = f"🔑 <b>MÃ OTP:</b> <code>{html.escape(m['code'])}</code>\n" if m["code"] else ""
-        snippet_short = (m["snippet"][:120] + "…") if len(m["snippet"]) > 120 else m["snippet"]
+    if limit == 1:
+        m = shown[0]
+        code_line = f"🔑 <b>MÃ OTP MỚI NHẤT:</b> <code>{html.escape(m['code'])}</code>\n\n" if m["code"] else ""
+        snippet_short = (m["snippet"][:180] + "…") if len(m["snippet"]) > 180 else m["snippet"]
         blocks.append(
-            f"<blockquote>"
-            f"<b>#{idx} • {html.escape(m['subject'] or '(Không có tiêu đề)')}</b>\n"
             f"{code_line}"
+            f"<blockquote>"
+            f"<b>📌 {html.escape(m['subject'] or '(Không có tiêu đề)')}</b>\n"
             f"👤 <code>{html.escape(m['sender'])}</code>\n"
-            f"🕒 {html.escape(m['time'])}\n"
+            f"🕒 {html.escape(m['time'])} (giờ VN)\n"
             f"<i>{html.escape(snippet_short)}</i>"
             f"</blockquote>"
         )
+    else:
+        for idx, m in enumerate(shown, start=1):
+            code_line = f"🔑 <b>MÃ OTP:</b> <code>{html.escape(m['code'])}</code>\n" if m["code"] else ""
+            snippet_short = (m["snippet"][:110] + "…") if len(m["snippet"]) > 110 else m["snippet"]
+            tag = "MỚI NHẤT" if idx == 1 else f"#{idx}"
+            blocks.append(
+                f"<blockquote>"
+                f"<b>{tag} • {html.escape(m['subject'] or '(Không có tiêu đề)')}</b>\n"
+                f"{code_line}"
+                f"👤 <code>{html.escape(m['sender'])}</code>\n"
+                f"🕒 {html.escape(m['time'])} (giờ VN)\n"
+                f"<i>{html.escape(snippet_short)}</i>"
+                f"</blockquote>"
+            )
     return "\n".join(blocks)
+
+
+def _mail_result_kb(limit: int = 1) -> InlineKeyboardMarkup:
+    toggle_btn = (
+        InlineKeyboardButton("📜 Xem 5 thư gần nhất", callback_data="mail_refresh|5")
+        if limit == 1
+        else InlineKeyboardButton("📌 Chỉ xem thư mới nhất", callback_data="mail_refresh|1")
+    )
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🔄 Tải lại", callback_data=f"mail_refresh|{limit}"),
+            toggle_btn,
+        ],
+        [
+            InlineKeyboardButton("📩 Đọc mail khác", callback_data="read_mail"),
+            InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
+        ],
+    ])
 
 
 async def auto_check_live_loop(bot):
@@ -2852,7 +2915,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]),
         )
 
-    elif data == "mail_refresh":
+    elif data == "mail_refresh" or data.startswith("mail_refresh|"):
+        limit = 1
+        if "|" in data:
+            try:
+                limit = max(1, min(5, int(data.split("|", 1)[1])))
+            except ValueError:
+                limit = 1
         creds = context.user_data.get("last_mail_creds")
         if not creds:
             await safe_edit_or_send(
@@ -2866,17 +2935,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_edit_or_send(
             update,
             context,
-            f"⏳ Đang tải lại hộp thư <code>{html.escape(addr)}</code>...",
+            f"⏳ Đang tải hộp thư <code>{html.escape(addr)}</code>...",
             None,
         )
-        msgs, err = await fetch_hotmail_messages_oauth2(addr, rt, cid, limit=5)
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔄 Tải lại hộp thư", callback_data="mail_refresh")],
-            [
-                InlineKeyboardButton("📩 Đọc mail khác", callback_data="read_mail"),
-                InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
-            ],
-        ])
+        msgs, err = await fetch_hotmail_messages_oauth2(addr, rt, cid, limit=limit)
+        kb = _mail_result_kb(limit)
         if err:
             await safe_edit_or_send(
                 update,
@@ -2888,7 +2951,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit_or_send(
                 update,
                 context,
-                format_mail_results_html(addr, msgs),
+                format_mail_results_html(addr, msgs, limit=limit),
                 kb,
             )
 
@@ -4306,18 +4369,12 @@ async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"⏳ Đang đọc hộp thư <code>{html.escape(addr)}</code>...",
             parse_mode="HTML",
         )
-        msgs, err = await fetch_hotmail_messages_oauth2(addr, rt, cid, limit=5)
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔄 Tải lại hộp thư", callback_data="mail_refresh")],
-            [
-                InlineKeyboardButton("📩 Đọc mail khác", callback_data="read_mail"),
-                InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
-            ],
-        ])
+        msgs, err = await fetch_hotmail_messages_oauth2(addr, rt, cid, limit=1)
+        kb = _mail_result_kb(1)
         if err:
             out_txt = f"❌ <b>Không đọc được hộp thư:</b>\n<code>{html.escape(err)}</code>"
         else:
-            out_txt = format_mail_results_html(addr, msgs)
+            out_txt = format_mail_results_html(addr, msgs, limit=1)
         try:
             await wait_msg.edit_text(out_txt, parse_mode="HTML", reply_markup=kb)
         except Exception:
@@ -4823,18 +4880,12 @@ async def cmd_read_mail(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"⏳ Đang đọc hộp thư <code>{html.escape(addr)}</code>...",
         parse_mode="HTML",
     )
-    msgs, err = await fetch_hotmail_messages_oauth2(addr, rt, cid, limit=5)
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔄 Tải lại hộp thư", callback_data="mail_refresh")],
-        [
-            InlineKeyboardButton("📩 Đọc mail khác", callback_data="read_mail"),
-            InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
-        ],
-    ])
+    msgs, err = await fetch_hotmail_messages_oauth2(addr, rt, cid, limit=1)
+    kb = _mail_result_kb(1)
     out_txt = (
         f"❌ <b>Không đọc được hộp thư:</b>\n<code>{html.escape(err)}</code>"
         if err
-        else format_mail_results_html(addr, msgs)
+        else format_mail_results_html(addr, msgs, limit=1)
     )
     try:
         await wait_msg.edit_text(out_txt, parse_mode="HTML", reply_markup=kb)
