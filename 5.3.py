@@ -512,14 +512,44 @@ def detect_platform(product_name: str) -> tuple:
 
 
 def extract_fb_uid(raw_line: str) -> Optional[str]:
-    """Lấy UID Facebook từ chuỗi UID rời hoặc dòng UID|PASS|2FA."""
+    """Lấy UID Facebook từ chuỗi UID rời hoặc dòng UID|PASS|2FA (bỏ qua nhãn TÀI KHOẢN:)."""
     s = (raw_line or "").strip()
     if "|" in s:
-        first = s.split("|", 1)[0].strip()
+        first = re.sub(r"^(?:TÀI\s*KHOẢN|TAI\s*KHOAN|UID|USER(?:NAME)?|TK)\s*:\s*", "", s.split("|", 1)[0].strip(), flags=re.IGNORECASE).strip()
         if first.isdigit() and 8 <= len(first) <= 20:
             return first
     m = re.search(r"\b(\d{8,20})\b", s)
     return m.group(1) if m else None
+
+
+def clean_account_info(raw_info: str) -> str:
+    """Tự động xoá nhãn thừa như 'TÀI KHOẢN:', 'MẬT KHẨU:', '2FA:' để lưu gọn & đồng bộ."""
+    s = (raw_info or "").strip()
+    if not s or "|" not in s:
+        return s
+    parts = []
+    for part in s.split("|"):
+        cleaned = re.sub(
+            r"^(?:TÀI\s*KHOẢN|TAI\s*KHOAN|MẬT\s*KHẨU|MAT\s*KHAU|PASS(?:WORD)?|2FA|MK|TK|UID)\s*:\s*",
+            "",
+            part.strip(),
+            flags=re.IGNORECASE,
+        ).strip()
+        parts.append(cleaned)
+    return "|".join(parts)
+
+
+def canonical_account_key(account_info: str) -> str:
+    """
+    Khoá định danh duy nhất của 1 tài khoản (chống trùng xuyên mọi định dạng & tên SP).
+    - Nếu có UID số (8–20 chữ số) -> 'UID:<uid>'
+    - Nếu không -> chuẩn hoá khoảng trắng & chữ thường của toàn bộ chuỗi.
+    """
+    cleaned = clean_account_info(account_info)
+    uid = extract_fb_uid(cleaned)
+    if uid:
+        return f"UID:{uid}"
+    return "RAW:" + re.sub(r"\s+", " ", cleaned).strip().lower()
 
 
 async def check_fb_uid_live(session: aiohttp.ClientSession, uid: str) -> str:
@@ -2921,36 +2951,40 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ----------------- ADMIN COMMANDS ----------------- #
 def import_accounts_from_text(text_content: str) -> tuple:
-    """Nhập tài khoản từ văn bản, tự động bỏ qua mọi acc đã tồn tại (đang bán HOẶC đã bán)."""
+    """
+    Nhập tài khoản từ văn bản:
+    - Tự xoá nhãn thừa ('TÀI KHOẢN:', 'MẬT KHẨU:', '2FA:').
+    - Chống trùng xuyên suốt mọi tên sản phẩm & định dạng (cả AVAILABLE lẫn SOLD).
+    """
     added = 0
     skipped = 0
     added_by_product = {}
     with get_db() as conn:
         cursor = conn.cursor()
-        existing = {
-            (r["p_key"], r["a_info"])
-            for r in cursor.execute(
-                "SELECT LOWER(TRIM(product_name)) AS p_key, TRIM(account_info) AS a_info FROM accounts"
-            ).fetchall()
-        }
+        existing_keys = set()
+        for r in cursor.execute("SELECT account_info FROM accounts").fetchall():
+            existing_keys.add(canonical_account_key(r["account_info"]))
+        for r in cursor.execute("SELECT account_info FROM orders").fetchall():
+            existing_keys.add(canonical_account_key(r["account_info"]))
+
         for line in text_content.splitlines():
             line = line.strip()
             if not line or line.startswith("#") or "|" not in line:
                 continue
-            product_name, account_info = line.split("|", 1)
+            product_name, raw_info = line.split("|", 1)
             p_name = product_name.strip()
-            a_info = account_info.strip()
+            a_info = clean_account_info(raw_info)
             if not p_name or not a_info:
                 continue
-            key = (p_name.lower(), a_info)
-            if key in existing:
+            c_key = canonical_account_key(a_info)
+            if c_key in existing_keys:
                 skipped += 1
                 continue
             cursor.execute(
                 "INSERT INTO accounts (product_name, account_info, status) VALUES (?, ?, 'AVAILABLE')",
                 (p_name, a_info),
             )
-            existing.add(key)
+            existing_keys.add(c_key)
             added += 1
             added_by_product[p_name] = added_by_product.get(p_name, 0) + 1
     return added, skipped, added_by_product
@@ -3056,13 +3090,23 @@ async def admin_add_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    product_name, account_info = text_input.split("|", 1)
-    product_name, account_info = product_name.strip(), account_info.strip()
+    product_name, raw_info = text_input.split("|", 1)
+    product_name = product_name.strip()
+    account_info = clean_account_info(raw_info)
     if not product_name or not account_info:
         await update.message.reply_text("❌ Tên sản phẩm và thông tin acc không được để trống!")
         return
 
+    c_key = canonical_account_key(account_info)
     with get_db() as conn:
+        for r in conn.execute("SELECT status, account_info FROM accounts").fetchall():
+            if canonical_account_key(r["account_info"]) == c_key:
+                await update.message.reply_text(
+                    f"⚠️ <b>Tài khoản đã tồn tại trong kho ({r['status']})!</b>\n"
+                    f"Không thêm để tránh trùng / thất thoát acc: <code>{html.escape(c_key)}</code>",
+                    parse_mode="HTML",
+                )
+                return
         conn.execute(
             "INSERT INTO accounts (product_name, account_info, status) VALUES (?, ?, 'AVAILABLE')",
             (product_name, account_info),
@@ -3334,44 +3378,48 @@ async def handle_bill_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def admin_dedupe_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Lọc trùng acc: /loctrung (cùng sản phẩm) hoặc /loctrung all (xuyên toàn kho, trị trùng V2/V3)."""
+    """
+    Lọc trùng thông minh toàn kho theo UID / canonical key:
+    - Tự xoá mọi acc trùng nhau dù khác tên SP (V2/V3) hay khác nhãn ('TÀI KHOẢN:').
+    - Tự xoá luôn acc đang AVAILABLE nếu UID đó ĐÃ TỪNG BÁN (nằm trong SOLD hoặc orders).
+    """
     if update.effective_user.id not in ADMIN_IDS:
         return
-    cross_all = bool(context.args and context.args[0].strip().lower() == "all")
     with get_db() as conn:
-        cursor = conn.cursor()
-        if cross_all:
-            cursor.execute(
-                """
-                DELETE FROM accounts
-                WHERE status = 'AVAILABLE'
-                  AND id NOT IN (
-                      SELECT MIN(id)
-                      FROM accounts
-                      WHERE status = 'AVAILABLE'
-                      GROUP BY TRIM(account_info)
-                  )
-                """
-            )
-        else:
-            cursor.execute(
-                """
-                DELETE FROM accounts
-                WHERE status = 'AVAILABLE'
-                  AND id NOT IN (
-                      SELECT MIN(id)
-                      FROM accounts
-                      WHERE status = 'AVAILABLE'
-                      GROUP BY LOWER(TRIM(product_name)), TRIM(account_info)
-                  )
-                """
-            )
-        removed = cursor.rowcount
-    scope = "xuyên toàn bộ sản phẩm" if cross_all else "trong cùng sản phẩm"
-    hint = "\n<i>(Nếu 2 mục khác tên bị trùng cùng list acc, gõ <code>/loctrung all</code> hoặc <code>/xoasp [STT]</code>)</i>" if not cross_all else ""
+        sold_keys = set()
+        for r in conn.execute("SELECT account_info FROM accounts WHERE status = 'SOLD'").fetchall():
+            sold_keys.add(canonical_account_key(r["account_info"]))
+        for r in conn.execute("SELECT account_info FROM orders").fetchall():
+            sold_keys.add(canonical_account_key(r["account_info"]))
+
+        avail_rows = conn.execute(
+            "SELECT id, account_info FROM accounts WHERE status = 'AVAILABLE' ORDER BY id ASC"
+        ).fetchall()
+
+        seen_keys = set()
+        dup_ids = []
+        already_sold_ids = []
+        for r in avail_rows:
+            ck = canonical_account_key(r["account_info"])
+            if ck in sold_keys:
+                already_sold_ids.append(r["id"])
+            elif ck in seen_keys:
+                dup_ids.append(r["id"])
+            else:
+                seen_keys.add(ck)
+
+        all_del = dup_ids + already_sold_ids
+        if all_del:
+            conn.executemany("DELETE FROM accounts WHERE id = ?", [(i,) for i in all_del])
+
     await update.message.reply_text(
-        f"✅ <b>Đã lọc trùng kho hàng ({scope})!</b>\n"
-        f"🗑 Số tài khoản bị trùng đã xoá: <b>{removed}</b>{hint}",
+        f"✅ <b>ĐÃ LỌC SẠCH KHO THÔNG MINH (THEO UID)!</b>\n\n"
+        f"<blockquote>"
+        f"🗑 Acc trùng lặp đã xoá: <b>{len(dup_ids)}</b>\n"
+        f"🚫 Acc đã bán bị sót lại đã xoá: <b>{len(already_sold_ids)}</b>\n"
+        f"📦 Acc sạch còn lại: <b>{len(seen_keys)}</b>"
+        f"</blockquote>\n"
+        f"<i>(Bot tự so sánh theo UID — trị dứt điểm trùng V2/V3 và khác nhãn 'TÀI KHOẢN:')</i>",
         parse_mode="HTML",
     )
 
