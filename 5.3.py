@@ -55,7 +55,7 @@ DB_PATH = os.getenv(
 DEFAULT_PRICE = 7000
 REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
 REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
-REFERRAL_PERCENT = 10  # % hoa hồng thưởng giới thiệu khi bạn mới nạp tiền lần đầu (vd: 5 = 5%)
+AUTO_CHECK_INTERVAL_SEC = 30 * 60  # Tự động kiểm tra live/die kho FB mỗi 30 phút
 LOW_STOCK_THRESHOLD = 2  # Ngưỡng cảnh báo sắp hết hàng cho Admin
 WARRANTY_HOURS = 10  # Thời hạn bảo hành đơn hàng (giờ)
 
@@ -440,55 +440,152 @@ def fmt_vnd(amount: int) -> str:
     return f"{int(amount):,}đ".replace(",", ".")
 
 
-async def try_reward_referrer(bot, user_id: int, deposit_amount: int):
-    """Thưởng REFERRAL_PERCENT (%) giá trị lần nạp đầu cho người giới thiệu (đúng 1 lần)."""
-    if REFERRAL_PERCENT <= 0 or deposit_amount <= 0:
-        return
-    bonus = int(deposit_amount * REFERRAL_PERCENT / 100)
-    if bonus <= 0:
-        return
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT full_name, referred_by, ref_rewarded FROM users WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
-        if not row or not row["referred_by"] or int(row["ref_rewarded"] or 0) == 1:
-            return
-        referrer_id = int(row["referred_by"])
-        if referrer_id == user_id:
-            return
-        cur = conn.execute(
-            "UPDATE users SET ref_rewarded = 1 WHERE user_id = ? AND COALESCE(ref_rewarded, 0) = 0",
-            (user_id,),
-        )
-        if cur.rowcount == 0:
-            return
-        friend_name = row["full_name"] or str(user_id)
+GAME_KEYWORDS = (
+    "liên quân", "lien quan", "free fire", "freefire", "pubg", "roblox",
+    "genshin", "valorant", "steam", "lmht", "lol", "game", "minecraft",
+    "fifa", "fc online", "tft", "tốc chiến", "toc chien", "naruto",
+    "clash", "brawl", "epic", "zing", "garena", "riot",
+)
 
-    credited = update_user_balance(
-        referrer_id,
-        bonus,
-        tx_type="REF_BONUS",
-        tx_ref=f"REF_{user_id}",
-        note=f"Hoa hồng {REFERRAL_PERCENT}% từ user {user_id} nạp {deposit_amount}đ",
-    )
-    if credited:
-        new_bal = get_user_balance(referrer_id)
-        try:
+
+def classify_product(product_name: str) -> str:
+    """Tự động phân loại kho: GAME hoặc MXH dựa trên tên sản phẩm."""
+    norm = norm_product_key(product_name)
+    for kw in GAME_KEYWORDS:
+        if kw in norm:
+            return "GAME"
+    return "MXH"
+
+
+def extract_fb_uid(raw_line: str) -> Optional[str]:
+    """Lấy UID Facebook từ chuỗi UID rời hoặc dòng UID|PASS|2FA."""
+    s = (raw_line or "").strip()
+    if "|" in s:
+        first = s.split("|", 1)[0].strip()
+        if first.isdigit() and 8 <= len(first) <= 20:
+            return first
+    m = re.search(r"\b(\d{8,20})\b", s)
+    return m.group(1) if m else None
+
+
+async def check_fb_uid_live(session: aiohttp.ClientSession, uid: str) -> str:
+    """
+    Kiểm tra nhanh trạng thái LIVE / DIE / UNKNOWN của UID Facebook qua endpoint ảnh công khai.
+    Trả về: 'LIVE', 'DIE', hoặc 'UNKNOWN' (nếu mạng lỗi / bị giới hạn tốc độ).
+    """
+    url = f"https://graph.facebook.com/{uid}/picture?type=normal&redirect=false"
+    try:
+        async with session.get(url) as resp:
+            if resp.status == 404:
+                return "DIE"
+            if resp.status == 200:
+                body = await resp.json(content_type=None)
+                data = body.get("data", {}) if isinstance(body, dict) else {}
+                pic_url = str(data.get("url", "") or "").lower()
+                is_silhouette = bool(data.get("is_silhouette", False))
+                if not pic_url:
+                    return "DIE"
+                if "static.xx.fbcdn.net" in pic_url and "rsrc.php" in pic_url and is_silhouette:
+                    return "DIE"
+                return "LIVE"
+            if resp.status in (400,):
+                body_txt = (await resp.text()).lower()
+                if "error" in body_txt:
+                    return "DIE"
+            return "UNKNOWN"
+    except Exception:
+        return "UNKNOWN"
+
+
+_ALERTED_DIE_IDS = set()
+
+
+async def scan_stock_die_accounts(bot, notify_if_clean_admin_id: Optional[int] = None) -> tuple:
+    """Quét toàn bộ acc FB đang AVAILABLE trong kho, trả về (checked, die_list)."""
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id, product_name, account_info FROM accounts WHERE status = 'AVAILABLE'"
+        ).fetchall()
+
+    targets = []
+    for r in rows:
+        if classify_product(r["product_name"]) != "MXH":
+            continue
+        p_norm = norm_product_key(r["product_name"])
+        if "tiktok" in p_norm or "gmail" in p_norm or "hotmail" in p_norm or "voucher" in p_norm:
+            continue
+        uid = extract_fb_uid(r["account_info"])
+        if uid and (uid.startswith("1000") or uid.startswith("615") or len(uid) >= 12):
+            targets.append((r["id"], r["product_name"], uid))
+
+    if not targets:
+        if notify_if_clean_admin_id:
             await bot.send_message(
-                chat_id=referrer_id,
-                text=(
-                    f"🎁 <b>NHẬN HOA HỒNG GIỚI THIỆU ({REFERRAL_PERCENT}%)!</b>\n\n"
-                    f"<blockquote>"
-                    f"👤 Bạn mới <b>{html.escape(friend_name)}</b> vừa nạp lần đầu: <b>{fmt_vnd(deposit_amount)}</b>\n"
-                    f"💰 Hoa hồng ({REFERRAL_PERCENT}%): <b>+{fmt_vnd(bonus)}</b>\n"
-                    f"💳 Số dư mới: <b>{fmt_vnd(new_bal)}</b>"
-                    f"</blockquote>"
-                ),
-                parse_mode="HTML",
+                chat_id=notify_if_clean_admin_id,
+                text="ℹ️ Không có tài khoản Facebook nào có UID hợp lệ trong kho để kiểm tra.",
             )
-        except Exception:
-            pass
+        return 0, []
+
+    timeout = aiohttp.ClientTimeout(total=10)
+    headers = {"User-Agent": "Mozilla/5.0"}
+    die_list = []
+    new_die_list = []
+
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        for acc_id, prod_name, uid in targets:
+            status = await check_fb_uid_live(session, uid)
+            if status == "DIE":
+                die_list.append((acc_id, prod_name, uid))
+                if acc_id not in _ALERTED_DIE_IDS:
+                    new_die_list.append((acc_id, prod_name, uid))
+                    _ALERTED_DIE_IDS.add(acc_id)
+            elif status == "LIVE":
+                _ALERTED_DIE_IDS.discard(acc_id)
+            await asyncio.sleep(0.4)
+
+    to_report = die_list if notify_if_clean_admin_id else new_die_list
+    if to_report:
+        lines = [
+            f"🚨 <b>PHÁT HIỆN {len(to_report)} ACC FB DIE TRONG KHO!</b>\n",
+            "<blockquote>",
+        ]
+        for acc_id, prod_name, uid in to_report[:25]:
+            lines.append(
+                f"• ID <code>{acc_id}</code> | UID <code>{uid}</code>\n"
+                f"  └ {html.escape(prod_name[:35])}"
+            )
+        if len(to_report) > 25:
+            lines.append(f"<i>...và {len(to_report) - 25} acc khác.</i>")
+        lines.append("</blockquote>\n")
+        lines.append("<i>Dùng <code>/xoaacc [ID]</code> để xoá từng con khỏi kho.</i>")
+        alert_text = "\n".join(lines)
+        recipients = [notify_if_clean_admin_id] if notify_if_clean_admin_id else ADMIN_IDS
+        for admin_id in recipients:
+            try:
+                await bot.send_message(chat_id=admin_id, text=alert_text, parse_mode="HTML")
+            except Exception:
+                pass
+    elif notify_if_clean_admin_id:
+        await bot.send_message(
+            chat_id=notify_if_clean_admin_id,
+            text=f"✅ Đã kiểm tra <b>{len(targets)}</b> acc FB trong kho — <b>không phát hiện acc DIE nào!</b>",
+            parse_mode="HTML",
+        )
+    return len(targets), die_list
+
+
+async def auto_check_live_loop(bot):
+    """Vòng lặp nền: tự động kiểm tra live/die kho FB mỗi 30 phút và báo Admin nếu có acc DIE."""
+    await asyncio.sleep(60)  # Chờ bot khởi động ổn định 1 phút rồi mới chạy lần đầu
+    while True:
+        try:
+            checked, die_list = await scan_stock_die_accounts(bot)
+            logger.info(f"Auto check live hoàn tất: đã check {checked} acc FB, phát hiện {len(die_list)} DIE.")
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.warning(f"Lỗi vòng lặp auto_check_live_loop: {e}")
+        await asyncio.sleep(AUTO_CHECK_INTERVAL_SEC)
 
 
 def build_stats_report() -> str:
@@ -800,23 +897,26 @@ async def show_buy_confirm(
 def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
     rows = [
         [
-            InlineKeyboardButton("🛒 Mua hàng", callback_data="buy_menu"),
+            InlineKeyboardButton("📱 Mua MXH", callback_data="buy_cat|MXH"),
+            InlineKeyboardButton("🎮 Mua Acc Game", callback_data="buy_cat|GAME"),
+        ],
+        [
             InlineKeyboardButton("📦 Kho hàng", callback_data="stock"),
-        ],
-        [
             InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
-            InlineKeyboardButton("👤 Tài khoản", callback_data="me"),
         ],
         [
+            InlineKeyboardButton("👤 Tài khoản", callback_data="me"),
             InlineKeyboardButton("🧑‍💻 Reg FB thuê", callback_data="reg_fb"),
-            InlineKeyboardButton("📖 Hướng dẫn", callback_data="guide"),
         ],
         [
             InlineKeyboardButton("🔐 Lấy mã 2FA", callback_data="get_2fa"),
-            InlineKeyboardButton("🤝 Mời bạn bè", callback_data="referral"),
+            InlineKeyboardButton("🟢 Check Live FB", callback_data="check_live"),
         ],
         [
+            InlineKeyboardButton("📖 Hướng dẫn", callback_data="guide"),
             InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
+        ],
+        [
             InlineKeyboardButton("💬 Hỗ trợ", callback_data="support"),
         ],
     ]
@@ -1050,40 +1150,7 @@ async def clear_qr_messages(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    with get_db() as conn:
-        is_new = conn.execute(
-            "SELECT 1 FROM users WHERE user_id = ?", (user.id,)
-        ).fetchone() is None
     ensure_user(user.id, user.full_name)
-
-    if is_new and context.args and context.args[0].startswith("ref_"):
-        ref_raw = context.args[0][4:].strip()
-        if ref_raw.isdigit():
-            ref_id = int(ref_raw)
-            if ref_id != user.id:
-                with get_db() as conn:
-                    exists_ref = conn.execute(
-                        "SELECT 1 FROM users WHERE user_id = ?", (ref_id,)
-                    ).fetchone()
-                    if exists_ref:
-                        conn.execute(
-                            "UPDATE users SET referred_by = ? WHERE user_id = ? AND referred_by IS NULL",
-                            (ref_id, user.id),
-                        )
-                if exists_ref:
-                    try:
-                        await context.bot.send_message(
-                            chat_id=ref_id,
-                            text=(
-                                f"🎉 <b>Bạn mới vừa tham gia qua link của bạn!</b>\n"
-                                f"👤 Tên: <b>{html.escape(user.full_name or 'Người dùng')}</b>\n"
-                                f"<i>Khi bạn ấy nạp tiền lần đầu, bạn sẽ tự động nhận hoa hồng <b>{REFERRAL_PERCENT}%</b>!</i>"
-                            ),
-                            parse_mode="HTML",
-                        )
-                    except Exception:
-                        pass
-
     await clear_qr_messages(context, user.id)
     await update.message.reply_text(
         home_text(user.first_name, user.id),
@@ -1117,8 +1184,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "reg_fb",
         "guide",
         "get_2fa",
-        "referral",
-        "admin_stats",
+                "admin_stats",
+        "check_live",
         "admin_panel",
         "send_bill",
         "cancel_bill",
@@ -1129,6 +1196,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "home":
         context.user_data.pop("awaiting_2fa_key", None)
         context.user_data.pop("awaiting_warranty_oid", None)
+        context.user_data.pop("awaiting_check_live", None)
         ensure_user(user_id, user.full_name)
         await safe_edit_or_send(
             update, context, home_text(user.first_name, user_id), home_keyboard(user_id)
@@ -1163,9 +1231,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]
         await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
 
-    elif data == "buy_menu":
-        items = get_grouped_stock()
-        if not items:
+    elif data == "buy_menu" or data.startswith("buy_cat|"):
+        all_items = get_grouped_stock()
+        if not all_items:
             await safe_edit_or_send(
                 update,
                 context,
@@ -1176,23 +1244,66 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+        if data == "buy_menu":
+            mxh_cnt = sum(1 for i in all_items if classify_product(i["name"]) == "MXH")
+            game_cnt = sum(1 for i in all_items if classify_product(i["name"]) == "GAME")
+            balance = get_user_balance(user_id)
+            await safe_edit_or_send(
+                update,
+                context,
+                f"🛒 <b>CHỌN DANH MỤC MUA HÀNG</b>\n"
+                f"💰 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n\n"
+                f"<i>Chọn nhóm sản phẩm bạn muốn mua bên dưới:</i>",
+                InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(f"📱 Mua MXH ({mxh_cnt} loại)", callback_data="buy_cat|MXH"),
+                            InlineKeyboardButton(f"🎮 Mua Acc Game ({game_cnt} loại)", callback_data="buy_cat|GAME"),
+                        ],
+                        [
+                            InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
+                            InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
+                        ],
+                    ]
+                ),
+            )
+            return
+
+        cat = data.split("|", 1)[1].upper()
+        items = [i for i in all_items if classify_product(i["name"]) == cat]
+        cat_title = "📱 <b>MUA TÀI KHOẢN MXH</b>" if cat == "MXH" else "🎮 <b>MUA ACC GAME</b>"
+        other_btn = (
+            InlineKeyboardButton("🎮 Mua Acc Game", callback_data="buy_cat|GAME")
+            if cat == "MXH"
+            else InlineKeyboardButton("📱 Mua MXH", callback_data="buy_cat|MXH")
+        )
+
+        if not items:
+            await safe_edit_or_send(
+                update,
+                context,
+                f"{cat_title}\n\n<i>Hiện danh mục này đang tạm hết hàng!</i>",
+                InlineKeyboardMarkup(
+                    [
+                        [other_btn],
+                        [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+                    ]
+                ),
+            )
+            return
+
         balance = get_user_balance(user_id)
         keyboard = []
         for item in items:
             label = f"🛒 {item['name']} • {fmt_vnd(item['price'])} ({item['qty']})"
-            # Dùng rep_id trong callback_data để không bao giờ vượt giới hạn 64 bytes
             keyboard.append(
                 [InlineKeyboardButton(label, callback_data=f"buy_id|{item['rep_id']}")]
             )
-        keyboard.append(
-            [
-                InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
-                InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
-            ]
-        )
+        keyboard.append([other_btn, InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge")])
+        keyboard.append([InlineKeyboardButton("🔙 Trang chủ", callback_data="home")])
 
         text = (
-            f"🛒 <b>CHỌN SẢN PHẨM BẠN MUỐN MUA</b>\n"
+            f"{cat_title}\n"
             f"💰 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n\n"
             f"<i>Chọn sản phẩm bên dưới để xem chi tiết & xác nhận mua:</i>"
         )
@@ -1617,7 +1728,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
                 InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
             ],
-            [InlineKeyboardButton("🤝 Mời bạn bè nhận thưởng", callback_data="referral")],
             [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
         ]
         await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
@@ -1821,41 +1931,24 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ),
         )
 
-    elif data == "referral":
-        bot_me = await context.bot.get_me()
-        bot_user = bot_me.username or ""
-        ref_link = f"https://t.me/{bot_user}?start=ref_{user_id}"
-        with get_db() as conn:
-            total_invited = conn.execute(
-                "SELECT COUNT(*) AS c FROM users WHERE referred_by = ?", (user_id,)
-            ).fetchone()["c"]
-            rewarded = conn.execute(
-                "SELECT COUNT(*) AS c FROM users WHERE referred_by = ? AND ref_rewarded = 1", (user_id,)
-            ).fetchone()["c"]
-            bonus_sum = conn.execute(
-                "SELECT COALESCE(SUM(amount), 0) AS s FROM transactions WHERE user_id = ? AND tx_type = 'REF_BONUS'",
-                (user_id,),
-            ).fetchone()["s"]
-        share_text = quote(f"Shop acc & tiện ích 2FA tự động 24/7 uy tín, vào nhận acc Free & mã giảm giá ngay!")
-        share_url = f"https://t.me/share/url?url={quote(ref_link)}&text={share_text}"
+    elif data == "check_live":
+        context.user_data["awaiting_check_live"] = True
+        context.user_data.pop("awaiting_2fa_key", None)
+        context.user_data.pop("awaiting_voucher_ctx", None)
+        context.user_data.pop("awaiting_buy_qty_rep_id", None)
+        context.user_data.pop("awaiting_reg_qty", None)
+        context.user_data.pop("awaiting_warranty_oid", None)
         await safe_edit_or_send(
             update,
             context,
-            f"🤝 <b>MỜI BẠN BÈ NHẬN THƯỞNG</b>\n\n"
-            f"<blockquote>"
-            f"🎁 Hoa hồng lần nạp đầu của bạn mới: <b>{REFERRAL_PERCENT}%</b>\n"
-            f"👥 Bạn bè đã mời: <b>{total_invited}</b>\n"
-            f"✅ Đã nhận thưởng: <b>{rewarded}</b> bạn\n"
-            f"💰 Tổng hoa hồng đã nhận: <b>{fmt_vnd(bonus_sum)}</b>"
-            f"</blockquote>\n\n"
-            f"🔗 <b>Link giới thiệu của bạn:</b>\n"
-            f"<code>{ref_link}</code>\n\n"
-            f"<i>Chạm vào link để sao chép hoặc bấm nút Chia sẻ bên dưới!</i>",
+            "🟢 <b>CHECK LIVE UID FACEBOOK</b>\n\n"
+            "<blockquote>"
+            "Gửi <b>UID Facebook</b> (mỗi dòng 1 UID, tối đa <b>20 UID/lần</b>).\n"
+            "Hoặc dán nguyên dòng <code>UID|PASS|2FA</code> bot tự tách UID kiểm tra giúp bạn."
+            "</blockquote>\n"
+            "<i>💡 Có thể dùng nhanh lệnh <code>/checklive UID</code>.</i>",
             InlineKeyboardMarkup(
-                [
-                    [InlineKeyboardButton("📤 Chia sẻ link ngay", url=share_url)],
-                    [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
-                ]
+                [[InlineKeyboardButton("❌ Huỷ", callback_data="home")]]
             ),
         )
 
@@ -2004,7 +2097,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             note=f"Admin {user_id} duyệt bill #{req_id}",
         )
         new_bal = get_user_balance(target_uid)
-        await try_reward_referrer(context.bot, target_uid, amt)
 
         try:
             await query.edit_message_caption(
@@ -2448,6 +2540,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• <code>/setvideo</code> — Gửi video hướng dẫn đăng nhập cho khách\n"
             f"• <code>/xoavideo</code> — Xoá video hướng dẫn đăng nhập\n"
             f"• <code>/thongke</code> — Báo cáo doanh thu, top SP & top khách\n"
+            f"• <code>/checkkho</code> — Quét live/die acc FB trong kho ngay (tự quét 30p/lần)\n"
             f"• <i>Hoặc gửi thẳng file <code>.txt</code> vào chat để nhập kho (khỏi sửa GitHub)</i>"
         )
         await safe_edit_or_send(
@@ -2993,7 +3086,6 @@ async def admin_approve_bill(update: Update, context: ContextTypes.DEFAULT_TYPE)
         note=f"Admin {update.effective_user.id} duyệt bill #{req_id}",
     )
     new_bal = get_user_balance(target_uid)
-    await try_reward_referrer(context.bot, target_uid, amount)
 
     await update.message.reply_text(
         f"✅ <b>Đã duyệt bill #{req_id}</b>\n"
@@ -3213,6 +3305,59 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get("awaiting_check_live"):
+        msg = update.effective_message
+        raw_lines = [ln.strip() for ln in (msg.text or "").splitlines() if ln.strip()]
+        uids = []
+        for ln in raw_lines:
+            u = extract_fb_uid(ln)
+            if u and u not in uids:
+                uids.append(u)
+        if not uids:
+            await msg.reply_text(
+                "❌ Không tìm thấy UID Facebook hợp lệ nào!\n"
+                "<i>Vui lòng gửi UID (8–20 chữ số) hoặc dòng <code>UID|PASS|2FA</code>.</i>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Huỷ", callback_data="home")]]),
+            )
+            return
+        uids = uids[:20]
+        context.user_data.pop("awaiting_check_live", None)
+        wait_msg = await msg.reply_text(f"⏳ Đang kiểm tra <b>{len(uids)}</b> UID Facebook...", parse_mode="HTML")
+
+        timeout = aiohttp.ClientTimeout(total=10)
+        headers = {"User-Agent": "Mozilla/5.0"}
+        res_lines = []
+        live_c = die_c = unk_c = 0
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            for u in uids:
+                st = await check_fb_uid_live(session, u)
+                if st == "LIVE":
+                    live_c += 1
+                    res_lines.append(f"🟢 <code>{u}</code> — <b>LIVE</b>")
+                elif st == "DIE":
+                    die_c += 1
+                    res_lines.append(f"🔴 <code>{u}</code> — <b>DIE</b>")
+                else:
+                    unk_c += 1
+                    res_lines.append(f"⚪ <code>{u}</code> — <i>Chưa xác định</i>")
+                await asyncio.sleep(0.25)
+
+        summary = f"📊 Kết quả: 🟢 <b>{live_c}</b> LIVE • 🔴 <b>{die_c}</b> DIE" + (f" • ⚪ <b>{unk_c}</b>" if unk_c else "")
+        await wait_msg.edit_text(
+            "🟢 <b>KẾT QUẢ CHECK LIVE FACEBOOK</b>\n\n"
+            "<blockquote>" + "\n".join(res_lines) + "</blockquote>\n\n"
+            + summary,
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("🔄 Check UID khác", callback_data="check_live")],
+                    [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+                ]
+            ),
+        )
+        return
+
     w_oid = context.user_data.get("awaiting_warranty_oid")
     if w_oid:
         msg = update.effective_message
@@ -3670,6 +3815,40 @@ async def admin_stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_check_live(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """User kiểm tra nhanh live/die UID Facebook: /checklive <UID>"""
+    msg = update.effective_message
+    raw = " ".join(context.args).strip() if context.args else ""
+    if not raw:
+        context.user_data["awaiting_check_live"] = True
+        await msg.reply_text(
+            "🟢 <b>CHECK LIVE UID FACEBOOK</b>\n\n"
+            "Dùng: <code>/checklive UID</code>\n"
+            "Hoặc gửi danh sách UID (tối đa 20 UID/lần) ngay bây giờ.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Huỷ", callback_data="home")]]),
+        )
+        return
+    uid = extract_fb_uid(raw)
+    if not uid:
+        await msg.reply_text("❌ Không tìm thấy UID Facebook hợp lệ.")
+        return
+    timeout = aiohttp.ClientTimeout(total=10)
+    headers = {"User-Agent": "Mozilla/5.0"}
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        st = await check_fb_uid_live(session, uid)
+    label = "🟢 <b>LIVE</b>" if st == "LIVE" else ("🔴 <b>DIE</b>" if st == "DIE" else "⚪ <i>Chưa xác định</i>")
+    await msg.reply_text(f"UID <code>{uid}</code>: {label}", parse_mode="HTML")
+
+
+async def admin_check_stock_live_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin chạy kiểm tra live/die toàn bộ kho FB ngay lập tức: /checkkho"""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    await update.message.reply_text("⏳ Đang quét kiểm tra live/die toàn bộ acc FB trong kho...")
+    await scan_stock_die_accounts(context.bot, notify_if_clean_admin_id=update.effective_user.id)
+
+
 # ----------------- SEPAY WEBHOOK SERVER ----------------- #
 def extract_user_id(content: str) -> Optional[int]:
     # Ưu tiên mẫu nội dung mới: NAP123456789
@@ -3777,7 +3956,6 @@ async def handle_sepay_webhook(request: web.Request):
             return web.json_response({"status": "duplicate_ignored"}, status=200)
 
         new_balance = get_user_balance(target_user_id)
-        await try_reward_referrer(request.app["bot"], target_user_id, amount)
         logger.info(f"AUTO CỘNG TIỀN OK: user={target_user_id} +{amount}đ -> {new_balance}đ")
         bot = request.app["bot"]
 
@@ -3872,6 +4050,8 @@ async def main():
     app.add_handler(CommandHandler("xoavideo", admin_delete_video_cmd))
     app.add_handler(CommandHandler("2fa", cmd_get_2fa))
     app.add_handler(CommandHandler("thongke", admin_stats_cmd))
+    app.add_handler(CommandHandler("checklive", cmd_check_live))
+    app.add_handler(CommandHandler("checkkho", admin_check_stock_live_cmd))
     app.add_handler(MessageHandler(filters.VIDEO, handle_guide_video))
     app.add_handler(MessageHandler(filters.PHOTO, handle_bill_photo))
     app.add_handler(CallbackQueryHandler(button_handler))
@@ -3900,9 +4080,15 @@ async def main():
     logger.info(f"Bot & Webhook SePay đang chạy trên cổng {port}...")
     await site.start()
 
+    check_task = asyncio.create_task(auto_check_live_loop(app.bot))
     try:
         await asyncio.Event().wait()
     finally:
+        check_task.cancel()
+        try:
+            await check_task
+        except asyncio.CancelledError:
+            pass
         await runner.cleanup()
         await app.updater.stop()
         await app.stop()
