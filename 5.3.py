@@ -270,6 +270,8 @@ def init_db():
             cursor.execute("ALTER TABLE accounts ADD COLUMN buyer_id INTEGER")
         if "sold_at" not in acc_cols:
             cursor.execute("ALTER TABLE accounts ADD COLUMN sold_at TIMESTAMP")
+        if "photo_file_id" not in acc_cols:
+            cursor.execute("ALTER TABLE accounts ADD COLUMN photo_file_id TEXT DEFAULT ''")
 
         # Nạp bảng giá mặc định nếu chưa có
         for key, price in DEFAULT_PRICES.items():
@@ -789,6 +791,10 @@ async def show_buy_confirm(
             "SELECT COUNT(*) AS c FROM accounts WHERE LOWER(TRIM(product_name)) = LOWER(TRIM(?)) AND status = 'AVAILABLE'",
             (product_name,),
         ).fetchone()["c"]
+        photo_cnt = conn.execute(
+            "SELECT COUNT(*) AS c FROM accounts WHERE LOWER(TRIM(product_name)) = LOWER(TRIM(?)) AND status = 'AVAILABLE' AND COALESCE(photo_file_id, '') != ''",
+            (product_name,),
+        ).fetchone()["c"]
 
     safe_name = html.escape(product_name)
     if stock_qty <= 0:
@@ -850,8 +856,10 @@ async def show_buy_confirm(
         kb_rows = [
             qty_row,
             enter_qty_row,
-            [InlineKeyboardButton(f"💵 Nạp nhanh {fmt_vnd(missing)}", callback_data=f"qr_amt|{missing}")],
         ]
+        if photo_cnt > 0:
+            kb_rows.append([InlineKeyboardButton(f"🖼 Xem ảnh acc ({photo_cnt} acc có ảnh)", callback_data=f"game_gallery|{rep_id}|0")])
+        kb_rows.append([InlineKeyboardButton(f"💵 Nạp nhanh {fmt_vnd(missing)}", callback_data=f"qr_amt|{missing}")])
         if v_row:
             kb_rows.append([InlineKeyboardButton("❌ Gỡ mã giảm giá", callback_data=f"remove_voucher|{rep_id}|{buy_qty}")])
         else:
@@ -879,8 +887,10 @@ async def show_buy_confirm(
     kb_rows = [
         qty_row,
         enter_qty_row,
-        [InlineKeyboardButton(f"✅ Xác nhận mua ({buy_qty} acc)", callback_data=f"confirm_buy|{rep_id}|{buy_qty}")],
     ]
+    if photo_cnt > 0:
+        kb_rows.append([InlineKeyboardButton(f"🖼 Xem ảnh acc ({photo_cnt} acc có ảnh)", callback_data=f"game_gallery|{rep_id}|0")])
+    kb_rows.append([InlineKeyboardButton(f"✅ Xác nhận mua ({buy_qty} acc)", callback_data=f"confirm_buy|{rep_id}|{buy_qty}")])
     if v_row:
         kb_rows.append([InlineKeyboardButton("❌ Gỡ mã giảm giá", callback_data=f"remove_voucher|{rep_id}|{buy_qty}")])
     else:
@@ -2036,6 +2046,235 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ),
         )
 
+    elif data.startswith("game_gallery|"):
+        parts = data.split("|")
+        rep_id = int(parts[1])
+        idx = int(parts[2]) if len(parts) >= 3 else 0
+        with get_db() as conn:
+            ref = conn.execute("SELECT product_name FROM accounts WHERE id = ?", (rep_id,)).fetchone()
+            if not ref:
+                await query.answer("Sản phẩm không còn tồn tại!", show_alert=True)
+                return
+            prod_name = ref["product_name"]
+            photos = conn.execute(
+                """
+                SELECT id, photo_file_id FROM accounts
+                WHERE LOWER(TRIM(product_name)) = LOWER(TRIM(?))
+                  AND status = 'AVAILABLE'
+                  AND COALESCE(photo_file_id, '') != ''
+                ORDER BY id ASC
+                """,
+                (prod_name,),
+            ).fetchall()
+        if not photos:
+            await query.answer("Sản phẩm này chưa có ảnh xem trước!", show_alert=True)
+            return
+
+        total = len(photos)
+        idx = idx % total
+        item = photos[idx]
+        acc_id = item["id"]
+        unit_price = get_product_price(prod_name)
+        caption = (
+            f"🎮 <b>{html.escape(prod_name)}</b>\n\n"
+            f"<blockquote>"
+            f"🖼 <b>Ảnh xem trước:</b> {idx + 1}/{total} (Mã acc <b>#{acc_id}</b>)\n"
+            f"🏷 <b>Giá bán:</b> <b>{fmt_vnd(unit_price)}</b>\n"
+            f"🔒 <i>Thông tin đăng nhập (TTTK) chỉ hiển thị sau khi thanh toán thành công!</i>"
+            f"</blockquote>"
+        )
+        nav_row = []
+        if total > 1:
+            nav_row = [
+                InlineKeyboardButton("◀ Trước", callback_data=f"game_gallery|{rep_id}|{(idx - 1) % total}"),
+                InlineKeyboardButton(f"{idx + 1}/{total}", callback_data=f"game_gallery|{rep_id}|{idx}"),
+                InlineKeyboardButton("Sau ▶", callback_data=f"game_gallery|{rep_id}|{(idx + 1) % total}"),
+            ]
+        kb_rows = []
+        if nav_row:
+            kb_rows.append(nav_row)
+        kb_rows.append([InlineKeyboardButton(f"✅ Mua đúng acc #{acc_id} ({fmt_vnd(unit_price)})", callback_data=f"buy_exact|{acc_id}")])
+        kb_rows.append([InlineKeyboardButton("🔙 Quay lại", callback_data=f"buy_id|{rep_id}")])
+        kb = InlineKeyboardMarkup(kb_rows)
+        try:
+            await context.bot.send_photo(
+                chat_id=user_id,
+                photo=item["photo_file_id"],
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+            if query.message:
+                try:
+                    await query.message.delete()
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.error(f"Lỗi gửi ảnh acc #{acc_id}: {e}")
+            await query.answer("Không tải được ảnh acc này!", show_alert=True)
+
+    elif data.startswith("buy_exact|"):
+        acc_id = int(data.split("|", 1)[1])
+        with get_db() as conn:
+            acc = conn.execute(
+                "SELECT id, product_name, status FROM accounts WHERE id = ?", (acc_id,)
+            ).fetchone()
+        if not acc or acc["status"] != "AVAILABLE":
+            await query.answer("Acc này vừa được bán hoặc không còn tồn tại!", show_alert=True)
+            return
+        prod_name = acc["product_name"]
+        unit_price = get_product_price(prod_name)
+        balance = get_user_balance(user_id)
+        if balance < unit_price:
+            missing = unit_price - balance
+            await safe_edit_or_send(
+                update,
+                context,
+                f"❌ <b>SỐ DƯ KHÔNG ĐỦ</b>\n\n"
+                f"<blockquote>"
+                f"🎮 Acc đã chọn: <b>#{acc_id} — {html.escape(prod_name)}</b>\n"
+                f"🏷 Giá bán: <b>{fmt_vnd(unit_price)}</b>\n"
+                f"💰 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n"
+                f"📉 Còn thiếu: <b>{fmt_vnd(missing)}</b>"
+                f"</blockquote>",
+                InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton(f"💵 Nạp nhanh {fmt_vnd(missing)}", callback_data=f"qr_amt|{missing}")],
+                        [InlineKeyboardButton("🔙 Quay lại", callback_data="buy_cat|GAME")],
+                    ]
+                ),
+            )
+            return
+        await safe_edit_or_send(
+            update,
+            context,
+            f"🧾 <b>XÁC NHẬN MUA ĐÚNG ACC #{acc_id}</b>\n\n"
+            f"<blockquote>"
+            f"🎮 Sản phẩm: <b>{html.escape(prod_name)}</b>\n"
+            f"🏷 Thanh toán: <b>{fmt_vnd(unit_price)}</b>\n"
+            f"💰 Số dư sau mua: <b>{fmt_vnd(balance - unit_price)}</b>"
+            f"</blockquote>\n\n"
+            f"🔒 <i>Thông tin tài khoản sẽ được gửi ngay sau khi bấm Xác nhận.</i>",
+            InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton(f"✅ Xác nhận mua acc #{acc_id}", callback_data=f"confirm_exact|{acc_id}")],
+                    [InlineKeyboardButton("🔙 Quay lại", callback_data="buy_cat|GAME")],
+                ]
+            ),
+        )
+
+    elif data.startswith("confirm_exact|"):
+        acc_id = int(data.split("|", 1)[1])
+        conn = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            acc = cursor.execute(
+                "SELECT id, product_name, account_info, status FROM accounts WHERE id = ?",
+                (acc_id,),
+            ).fetchone()
+            if not acc or acc["status"] != "AVAILABLE":
+                cursor.execute("ROLLBACK")
+                await safe_edit_or_send(
+                    update,
+                    context,
+                    "❌ Rất tiếc, acc này vừa được người khác mua mất rồi!",
+                    InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Xem acc khác", callback_data="buy_cat|GAME")]]),
+                )
+                return
+            product_name = acc["product_name"]
+            account_info = acc["account_info"]
+            p_norm = norm_product_key(product_name)
+            p_rows = cursor.execute("SELECT product_key, display_name, price FROM product_prices").fetchall()
+            price = None
+            for r in p_rows:
+                if norm_product_key(r["product_key"]) == p_norm or norm_product_key(r["display_name"]) == p_norm:
+                    price = int(r["price"])
+                    break
+            if price is None:
+                price = DEFAULT_PRICE
+                for r in p_rows:
+                    rk = norm_product_key(r["product_key"])
+                    if rk and rk in p_norm:
+                        price = int(r["price"])
+                        break
+            bal_row = cursor.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            cur_bal = int(bal_row["balance"]) if bal_row else 0
+            if cur_bal < price:
+                cursor.execute("ROLLBACK")
+                await safe_edit_or_send(
+                    update,
+                    context,
+                    f"❌ Số dư không đủ! Cần <b>{fmt_vnd(price)}</b>, hiện có <b>{fmt_vnd(cur_bal)}</b>.",
+                    InlineKeyboardMarkup([[InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge")]]),
+                )
+                return
+            cursor.execute(
+                "UPDATE accounts SET status = 'SOLD', buyer_id = ?, sold_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'AVAILABLE'",
+                (user_id, acc_id),
+            )
+            cursor.execute(
+                "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                (price, user_id, price),
+            )
+            cursor.execute(
+                "INSERT INTO orders (user_id, product_name, account_info, price) VALUES (?, ?, ?, ?)",
+                (user_id, product_name, account_info, price),
+            )
+            order_id = cursor.lastrowid
+            new_balance = cur_bal - price
+            cursor.execute("COMMIT")
+        except Exception as e:
+            logger.error(f"Lỗi mua acc exact #{acc_id}: {e}")
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            await safe_edit_or_send(update, context, "⚠️ Có lỗi khi xử lý đơn hàng, chưa trừ tiền!")
+            return
+        finally:
+            conn.close()
+
+        safe_name = html.escape(product_name)
+        safe_info = html.escape(account_info)
+        await safe_edit_or_send(
+            update,
+            context,
+            f"✅ <b>MUA ACC GAME THÀNH CÔNG (#{order_id})</b>\n\n"
+            f"<blockquote>"
+            f"🎮 <b>Sản phẩm:</b> {safe_name} (Mã acc #{acc_id})\n"
+            f"💸 <b>Đã trừ:</b> {fmt_vnd(price)}\n"
+            f"💰 <b>Số dư còn lại:</b> {fmt_vnd(new_balance)}"
+            f"</blockquote>\n\n"
+            f"🔑 <b>Thông tin tài khoản:</b>\n<pre>{safe_info}</pre>\n\n"
+            f"🛡 <b>Bảo hành 10 giờ</b> — nếu lỗi liên hệ {html.escape(SUPPORT_ADMIN)} hoặc Zalo <code>{SUPPORT_ZALO}</code>.",
+            InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("🎮 Xem acc game khác", callback_data="buy_cat|GAME")],
+                    [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+                ]
+            ),
+        )
+        for admin_id in ADMIN_IDS:
+            try:
+                await context.bot.send_message(
+                    chat_id=admin_id,
+                    text=(
+                        f"🎮 <b>ĐƠN ACC GAME #{order_id} (Mã acc #{acc_id})</b>\n"
+                        f"👤 Khách: <code>{user_id}</code> | 💰 <b>{fmt_vnd(price)}</b>\n"
+                        f"📌 {safe_name}\n<pre>{safe_info}</pre>"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+    elif data == "themgame_cancel":
+        if user_id in ADMIN_IDS:
+            context.user_data.pop("pending_game_acc", None)
+            await safe_edit_or_send(update, context, "Đã huỷ thêm acc game có ảnh.")
+
     elif data == "send_bill":
         context.user_data["awaiting_bill"] = True
         text = (
@@ -2541,6 +2780,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• <code>/xoavideo</code> — Xoá video hướng dẫn đăng nhập\n"
             f"• <code>/thongke</code> — Báo cáo doanh thu, top SP & top khách\n"
             f"• <code>/checkkho</code> — Quét live/die acc FB trong kho ngay (tự quét 30p/lần)\n"
+            f"• <code>/themgame Tên SP | TTTK</code> — Thêm acc game có ảnh xem trước\n"
             f"• <i>Hoặc gửi thẳng file <code>.txt</code> vào chat để nhập kho (khỏi sửa GitHub)</i>"
         )
         await safe_edit_or_send(
@@ -2865,6 +3105,40 @@ async def admin_add_money(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_bill_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    msg = update.effective_message
+    if user and user.id in ADMIN_IDS and msg and msg.photo:
+        raw_cap = (msg.caption or "").strip()
+        # Hỗ trợ 2 cách thêm acc game có ảnh:
+        # 1) Gửi ảnh kèm caption: /themgame Tên SP | Thông tin acc
+        # 2) Gõ /themgame Tên SP | Thông tin acc trước, rồi gửi ảnh sau
+        pending = context.user_data.get("pending_game_acc")
+        if raw_cap.lower().startswith("/themgame ") and "|" in raw_cap:
+            payload = raw_cap.split(None, 1)[1]
+            p_name, a_info = payload.split("|", 1)
+            pending = (p_name.strip(), a_info.strip())
+        if pending:
+            p_name, a_info = pending
+            if p_name and a_info:
+                photo_file_id = msg.photo[-1].file_id
+                with get_db() as conn:
+                    cur = conn.execute(
+                        "INSERT INTO accounts (product_name, account_info, status, photo_file_id) VALUES (?, ?, 'AVAILABLE', ?)",
+                        (p_name, a_info, photo_file_id),
+                    )
+                    new_id = cur.lastrowid
+                context.user_data.pop("pending_game_acc", None)
+                await msg.reply_text(
+                    f"✅ <b>ĐÃ THÊM ACC GAME CÓ ẢNH (#{new_id})!</b>\n\n"
+                    f"<blockquote>"
+                    f"🎮 Sản phẩm: <b>{html.escape(p_name)}</b>\n"
+                    f"🆔 Mã acc: <code>#{new_id}</code>\n"
+                    f"🔒 <i>Khách chỉ xem được ảnh, KHÔNG thấy TTTK trước khi mua.</i>"
+                    f"</blockquote>",
+                    parse_mode="HTML",
+                )
+                return
+
     if not context.user_data.get("awaiting_bill"):
         return
     user = update.effective_user
@@ -3849,6 +4123,36 @@ async def admin_check_stock_live_cmd(update: Update, context: ContextTypes.DEFAU
     await scan_stock_die_accounts(context.bot, notify_if_clean_admin_id=update.effective_user.id)
 
 
+async def admin_add_game_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Thêm acc game có ảnh xem trước: /themgame Tên SP | Thông tin acc (rồi gửi ảnh)."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    raw_msg = update.effective_message.text or ""
+    m = re.match(r"^/themgame(?:@\w+)?\s+(.*)$", raw_msg, re.DOTALL | re.IGNORECASE)
+    text_input = m.group(1).strip() if m else " ".join(context.args)
+    if "|" not in text_input:
+        await update.message.reply_text(
+            "❌ Sai cú pháp! Dùng 1 trong 2 cách:\n"
+            "• Cách 1: Gõ <code>/themgame ACC LIÊN QUÂN | tk|mk</code> rồi gửi ảnh tiếp theo.\n"
+            "• Cách 2: Gửi thẳng <b>ảnh</b> kèm caption <code>/themgame ACC LIÊN QUÂN | tk|mk</code>.",
+            parse_mode="HTML",
+        )
+        return
+    p_name, a_info = text_input.split("|", 1)
+    p_name, a_info = p_name.strip(), a_info.strip()
+    if not p_name or not a_info:
+        await update.message.reply_text("❌ Tên sản phẩm và thông tin acc không được để trống!")
+        return
+    context.user_data["pending_game_acc"] = (p_name, a_info)
+    await update.message.reply_text(
+        f"📸 <b>GỬI ẢNH CHO ACC GAME</b>\n\n"
+        f"📌 Sản phẩm: <b>{html.escape(p_name)}</b>\n"
+        f"<i>Hãy gửi <b>ảnh chụp acc</b> ngay bây giờ. Khách sẽ xem được ảnh này mà KHÔNG thấy thông tin tài khoản trước khi thanh toán!</i>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Huỷ", callback_data="themgame_cancel")]]),
+    )
+
+
 # ----------------- SEPAY WEBHOOK SERVER ----------------- #
 def extract_user_id(content: str) -> Optional[int]:
     # Ưu tiên mẫu nội dung mới: NAP123456789
@@ -4052,6 +4356,7 @@ async def main():
     app.add_handler(CommandHandler("thongke", admin_stats_cmd))
     app.add_handler(CommandHandler("checklive", cmd_check_live))
     app.add_handler(CommandHandler("checkkho", admin_check_stock_live_cmd))
+    app.add_handler(CommandHandler("themgame", admin_add_game_cmd))
     app.add_handler(MessageHandler(filters.VIDEO, handle_guide_video))
     app.add_handler(MessageHandler(filters.PHOTO, handle_bill_photo))
     app.add_handler(CallbackQueryHandler(button_handler))
