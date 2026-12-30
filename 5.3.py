@@ -450,13 +450,65 @@ GAME_KEYWORDS = (
 )
 
 
+PLATFORM_RULES = {
+    "GAME": [
+        ("LQ", "⚔️ Liên Quân", ("liên quân", "lien quan", " lq", "lq ")),
+        ("FF", "🔥 Free Fire", ("free fire", "freefire", " ff", "ff ")),
+        ("PG", "🪂 PUBG", ("pubg",)),
+        ("RB", "🧱 Roblox", ("roblox",)),
+        ("GS", "🌟 Genshin Impact", ("genshin",)),
+        ("VL", "🎯 Valorant", ("valorant", "riot")),
+        ("LL", "🏆 LMHT / Tốc Chiến", ("lmht", "lol", "tốc chiến", "toc chien")),
+        ("FC", "⚽ FIFA / FC Online", ("fifa", "fc online", "fo4")),
+        ("MC", "⛏ Minecraft", ("minecraft",)),
+        ("ST", "🎮 Steam / Epic", ("steam", "epic")),
+        ("GO", "🎲 Game Khác", ()),
+    ],
+    "MXH": [
+        ("FB", "📘 Facebook", ("facebook", "fb", "via", "bm")),
+        ("TT", "🎵 TikTok", ("tiktok", "tik tok")),
+        ("IG", "📸 Instagram", ("instagram", "insta", " ig", "ig ")),
+        ("TH", "🧵 Threads", ("threads", "thread")),
+        ("X", "🐦 X / Twitter", ("twitter", "x.com")),
+        ("TG", "✈️ Telegram", ("telegram", "tele", "tdata")),
+        ("ML", "📧 Gmail / Mail", ("gmail", "hotmail", "outlook", "yahoo", "mail")),
+        ("YT", "▶️ YouTube", ("youtube", "yt")),
+        ("VC", "🎟 Voucher", ("voucher", "bumx", "mã giảm")),
+        ("OT", "📦 MXH Khác", ()),
+    ],
+}
+
+
 def classify_product(product_name: str) -> str:
-    """Tự động phân loại kho: GAME hoặc MXH dựa trên tên sản phẩm."""
-    norm = norm_product_key(product_name)
+    """Tự động phân loại cấp 1: GAME hoặc MXH dựa trên tên sản phẩm."""
+    norm = f" {norm_product_key(product_name)} "
     for kw in GAME_KEYWORDS:
         if kw in norm:
             return "GAME"
+    for p_code, _label, kws in PLATFORM_RULES["GAME"]:
+        for kw in kws:
+            if kw in norm:
+                return "GAME"
     return "MXH"
+
+
+def detect_platform(product_name: str) -> tuple:
+    """
+    Tự động phân loại cấp 2: trả về (cat, plat_code, plat_label).
+    Ví dụ: ('MXH', 'FB', '📘 Facebook') hoặc ('GAME', 'LQ', '⚔️ Liên Quân').
+    """
+    cat = classify_product(product_name)
+    norm = f" {norm_product_key(product_name)} "
+    rules = PLATFORM_RULES[cat]
+    for p_code, p_label, kws in rules:
+        if not kws:
+            continue
+        for kw in kws:
+            if kw in norm:
+                return cat, p_code, p_label
+    # Fallback về mục "Khác" cuối danh sách
+    last_code, last_label, _ = rules[-1]
+    return cat, last_code, last_label
 
 
 def extract_fb_uid(raw_line: str) -> Optional[str]:
@@ -1241,7 +1293,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]
         await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
 
-    elif data == "buy_menu" or data.startswith("buy_cat|"):
+    elif data == "buy_menu" or data.startswith("buy_cat|") or data.startswith("buy_plat|"):
         all_items = get_grouped_stock()
         if not all_items:
             await safe_edit_or_send(
@@ -1279,23 +1331,83 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        cat = data.split("|", 1)[1].upper()
-        items = [i for i in all_items if classify_product(i["name"]) == cat]
-        cat_title = "📱 <b>MUA TÀI KHOẢN MXH</b>" if cat == "MXH" else "🎮 <b>MUA ACC GAME</b>"
-        other_btn = (
-            InlineKeyboardButton("🎮 Mua Acc Game", callback_data="buy_cat|GAME")
-            if cat == "MXH"
-            else InlineKeyboardButton("📱 Mua MXH", callback_data="buy_cat|MXH")
-        )
+        if data.startswith("buy_cat|"):
+            cat = data.split("|", 1)[1].upper()
+            cat_title = "📱 <b>MUA TÀI KHOẢN MXH</b>" if cat == "MXH" else "🎮 <b>MUA ACC GAME</b>"
+            other_btn = (
+                InlineKeyboardButton("🎮 Mua Acc Game", callback_data="buy_cat|GAME")
+                if cat == "MXH"
+                else InlineKeyboardButton("📱 Mua MXH", callback_data="buy_cat|MXH")
+            )
+            # Gom nhóm tự động theo từng nền tảng con (chỉ hiện nền tảng đang còn hàng)
+            plat_groups = {}
+            for item in all_items:
+                i_cat, p_code, p_label = detect_platform(item["name"])
+                if i_cat != cat:
+                    continue
+                if p_code not in plat_groups:
+                    plat_groups[p_code] = {"label": p_label, "types": 0, "qty": 0}
+                plat_groups[p_code]["types"] += 1
+                plat_groups[p_code]["qty"] += int(item["qty"])
 
+            if not plat_groups:
+                await safe_edit_or_send(
+                    update,
+                    context,
+                    f"{cat_title}\n\n<i>Hiện danh mục này đang tạm hết hàng!</i>",
+                    InlineKeyboardMarkup(
+                        [
+                            [other_btn],
+                            [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+                        ]
+                    ),
+                )
+                return
+
+            balance = get_user_balance(user_id)
+            keyboard = []
+            # Giữ đúng thứ tự ưu tiên trong PLATFORM_RULES
+            for p_code, _p_label, _kws in PLATFORM_RULES.get(cat, []):
+                if p_code not in plat_groups:
+                    continue
+                g = plat_groups[p_code]
+                btn_text = f"{g['label']} ({g['types']} loại • {g['qty']} acc)"
+                keyboard.append([InlineKeyboardButton(btn_text, callback_data=f"buy_plat|{cat}|{p_code}")])
+            keyboard.append([other_btn, InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge")])
+            keyboard.append([InlineKeyboardButton("🔙 Trang chủ", callback_data="home")])
+
+            await safe_edit_or_send(
+                update,
+                context,
+                f"{cat_title}\n"
+                f"💰 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n\n"
+                f"<i>Chọn nền tảng bạn muốn mua bên dưới:</i>",
+                InlineKeyboardMarkup(keyboard),
+            )
+            return
+
+        # buy_plat|<CAT>|<PLAT_CODE>
+        parts = data.split("|")
+        cat = parts[1].upper()
+        p_code = parts[2].upper()
+        plat_label = p_code
+        for rc, rl, _ in PLATFORM_RULES.get(cat, []):
+            if rc == p_code:
+                plat_label = rl
+                break
+
+        items = [
+            i for i in all_items
+            if detect_platform(i["name"])[:2] == (cat, p_code)
+        ]
         if not items:
             await safe_edit_or_send(
                 update,
                 context,
-                f"{cat_title}\n\n<i>Hiện danh mục này đang tạm hết hàng!</i>",
+                f"{plat_label}\n\n<i>Nền tảng này vừa hết hàng!</i>",
                 InlineKeyboardMarkup(
                     [
-                        [other_btn],
+                        [InlineKeyboardButton("🔙 Chọn nền tảng khác", callback_data=f"buy_cat|{cat}")],
                         [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
                     ]
                 ),
@@ -1309,15 +1421,22 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             keyboard.append(
                 [InlineKeyboardButton(label, callback_data=f"buy_id|{item['rep_id']}")]
             )
-        keyboard.append([other_btn, InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge")])
-        keyboard.append([InlineKeyboardButton("🔙 Trang chủ", callback_data="home")])
-
-        text = (
-            f"{cat_title}\n"
-            f"💰 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n\n"
-            f"<i>Chọn sản phẩm bên dưới để xem chi tiết & xác nhận mua:</i>"
+        keyboard.append(
+            [
+                InlineKeyboardButton("🔙 Nền tảng khác", callback_data=f"buy_cat|{cat}"),
+                InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
+            ]
         )
-        await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
+        keyboard.append([InlineKeyboardButton("🏠 Trang chủ", callback_data="home")])
+
+        await safe_edit_or_send(
+            update,
+            context,
+            f"<b>{html.escape(plat_label)}</b>\n"
+            f"💰 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n\n"
+            f"<i>Chọn sản phẩm bên dưới để xem chi tiết & xác nhận mua:</i>",
+            InlineKeyboardMarkup(keyboard),
+        )
 
     elif data.startswith("buy_id|"):
         rep_id = int(data.split("|", 1)[1])
