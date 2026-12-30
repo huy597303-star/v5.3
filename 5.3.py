@@ -1,7 +1,10 @@
 import asyncio
 import base64
 import hashlib
+import email as email_lib
+from email.header import decode_header
 import hmac
+import imaplib
 import struct
 import time
 import html
@@ -668,6 +671,231 @@ async def scan_stock_die_accounts(bot, notify_if_clean_admin_id: Optional[int] =
     return len(targets), die_list
 
 
+def _decode_mime_str(val: str) -> str:
+    if not val:
+        return ""
+    parts = []
+    for chunk, enc in decode_header(val):
+        if isinstance(chunk, bytes):
+            try:
+                parts.append(chunk.decode(enc or "utf-8", errors="replace"))
+            except Exception:
+                parts.append(chunk.decode("utf-8", errors="replace"))
+        else:
+            parts.append(str(chunk))
+    return "".join(parts).strip()
+
+
+def parse_mail_credentials(raw: str) -> Optional[tuple]:
+    """
+    Tách (email, password, refresh_token, client_id) từ chuỗi người dùng gửi.
+    Hỗ trợ:
+    - email|pass|refresh_token|client_id
+    - email|pass|refresh_token|client_id | PASS TIKTOK: ...
+    - Tên SP | email|pass|refresh_token|client_id
+    """
+    s = (raw or "").strip()
+    if not s or "|" not in s:
+        return None
+    parts = [p.strip() for p in s.split("|") if p.strip()]
+    email_idx = -1
+    for i, p in enumerate(parts):
+        if "@" in p and "." in p and " " not in p:
+            email_idx = i
+            break
+    if email_idx == -1 or len(parts) < email_idx + 4:
+        return None
+    addr = parts[email_idx]
+    pw = parts[email_idx + 1]
+    rt = parts[email_idx + 2]
+    cid = parts[email_idx + 3]
+    if not addr or not rt or not cid:
+        return None
+    return (addr, pw, rt, cid)
+
+
+def extract_mail_otp(text: str) -> str:
+    """Trích xuất mã xác minh / OTP (4–8 chữ số) từ tiêu đề và nội dung mail."""
+    if not text:
+        return ""
+    clean = re.sub(r"<[^>]+>", " ", text)
+    clean = html.unescape(clean)
+    # Ưu tiên mã nằm gần từ khoá xác minh
+    m = re.search(
+        r"(?:code|mã|otp|pin|verification|security|login|xác\s*minh|xác\s*nhận)[^\d]{0,30}(\b\d{4,8}\b)",
+        clean,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        return m.group(1)
+    # Fallback: mã 6-8 số đứng riêng (tránh năm 2024-2029)
+    for cand in re.findall(r"\b(\d{6,8})\b", clean):
+        if not cand.startswith("202"):
+            return cand
+    return ""
+
+
+def _read_imap_xoauth2(email_addr: str, access_token: str, limit: int = 5) -> list:
+    auth_bytes = f"user={email_addr}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
+    imap = imaplib.IMAP4_SSL("outlook.office365.com", 993)
+    try:
+        imap.authenticate("XOAUTH2", lambda _x: auth_bytes)
+        imap.select("INBOX", readonly=True)
+        status, data = imap.search(None, "ALL")
+        if status != "OK" or not data or not data[0]:
+            return []
+        ids = data[0].split()[-limit:][::-1]
+        msgs = []
+        for mid in ids:
+            st, msg_data = imap.fetch(mid, "(RFC822)")
+            if st != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                continue
+            em = email_lib.message_from_bytes(msg_data[0][1])
+            sender = _decode_mime_str(em.get("From", ""))
+            subj = _decode_mime_str(em.get("Subject", ""))
+            date_str = _decode_mime_str(em.get("Date", ""))
+            body = ""
+            if em.is_multipart():
+                for part in em.walk():
+                    ctype = part.get_content_type()
+                    if ctype == "text/plain":
+                        payload = part.get_payload(decode=True)
+                        if payload:
+                            body = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+                            break
+                if not body:
+                    for part in em.walk():
+                        if part.get_content_type() == "text/html":
+                            payload = part.get_payload(decode=True)
+                            if payload:
+                                raw_h = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+                                body = re.sub(r"<[^>]+>", " ", html.unescape(raw_h))
+                                break
+            else:
+                payload = em.get_payload(decode=True)
+                if payload:
+                    raw_b = payload.decode(em.get_content_charset() or "utf-8", errors="replace")
+                    body = re.sub(r"<[^>]+>", " ", html.unescape(raw_b))
+            body_clean = re.sub(r"\s+", " ", body).strip()
+            code = extract_mail_otp(f"{subj} {body_clean}")
+            msgs.append({
+                "sender": sender[:80],
+                "subject": subj[:120],
+                "time": date_str[:25],
+                "snippet": body_clean[:180],
+                "code": code,
+            })
+        return msgs
+    finally:
+        try:
+            imap.logout()
+        except Exception:
+            pass
+
+
+async def fetch_hotmail_messages_oauth2(
+    email_addr: str, refresh_token: str, client_id: str, limit: int = 5
+) -> tuple:
+    """
+    Đọc hộp thư Hotmail/Outlook bằng OAuth2 refresh_token + client_id.
+    1) Ưu tiên Microsoft Graph API (HTTPS, nhanh, không bị chặn port).
+    2) Tự động fallback sang IMAP XOAUTH2 nếu token chỉ có quyền IMAP.
+    Trả về: (list_messages, error_str)
+    """
+    token_url = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+    timeout = aiohttp.ClientTimeout(total=15)
+    last_err = ""
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        # Bước 1: Thử Microsoft Graph API
+        try:
+            payload = {
+                "client_id": client_id,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+                "scope": "https://graph.microsoft.com/Mail.Read offline_access",
+            }
+            async with session.post(token_url, data=payload) as resp:
+                tdata = await resp.json(content_type=None)
+                if resp.status == 200 and tdata.get("access_token"):
+                    access_token = tdata["access_token"]
+                    g_url = (
+                        f"https://graph.microsoft.com/v1.0/me/messages"
+                        f"?$top={limit}&$orderby=receivedDateTime%20desc"
+                        f"&$select=subject,from,receivedDateTime,bodyPreview"
+                    )
+                    headers = {"Authorization": f"Bearer {access_token}"}
+                    async with session.get(g_url, headers=headers) as mresp:
+                        if mresp.status == 200:
+                            mdata = await mresp.json(content_type=None)
+                            out = []
+                            for it in mdata.get("value", []):
+                                sender = ((it.get("from") or {}).get("emailAddress") or {}).get("address", "")
+                                subj = (it.get("subject") or "").strip()
+                                preview = re.sub(r"\s+", " ", (it.get("bodyPreview") or "").strip())
+                                rdt = (it.get("receivedDateTime") or "").replace("T", " ").replace("Z", "")[:16]
+                                code = extract_mail_otp(f"{subj} {preview}")
+                                out.append({
+                                    "sender": sender[:80],
+                                    "subject": subj[:120],
+                                    "time": rdt,
+                                    "snippet": preview[:180],
+                                    "code": code,
+                                })
+                            return out, ""
+                        else:
+                            last_err = f"Graph API HTTP {mresp.status}"
+                else:
+                    last_err = str(tdata.get("error_description") or tdata.get("error") or f"Token HTTP {resp.status}")[:140]
+        except Exception as e:
+            last_err = str(e)[:140]
+
+        # Bước 2: Fallback sang IMAP XOAUTH2
+        try:
+            payload_imap = {
+                "client_id": client_id,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+                "scope": "https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
+            }
+            async with session.post(token_url, data=payload_imap) as resp:
+                tdata = await resp.json(content_type=None)
+                if resp.status == 200 and tdata.get("access_token"):
+                    msgs = await asyncio.to_thread(_read_imap_xoauth2, email_addr, tdata["access_token"], limit)
+                    return msgs, ""
+                else:
+                    imap_err = str(tdata.get("error_description") or tdata.get("error") or f"IMAP Token HTTP {resp.status}")[:140]
+                    last_err = last_err or imap_err
+        except Exception as e:
+            last_err = f"{last_err} | IMAP: {str(e)[:100]}" if last_err else str(e)[:140]
+
+    return [], last_err or "Không thể đọc hộp thư (token hết hạn hoặc sai định dạng)."
+
+
+def format_mail_results_html(email_addr: str, messages: list) -> str:
+    header = f"📩 <b>HỘP THƯ:</b> <code>{html.escape(email_addr)}</code>\n"
+    if not messages:
+        return (
+            f"{header}\n"
+            f"<i>📭 Hộp thư trống hoặc chưa có thư mới.</i>\n"
+            f"<i>Bấm <b>🔄 Tải lại hộp thư</b> để kiểm tra lại.</i>"
+        )
+    blocks = [header]
+    for idx, m in enumerate(messages[:5], start=1):
+        code_line = f"🔑 <b>MÃ OTP:</b> <code>{html.escape(m['code'])}</code>\n" if m["code"] else ""
+        snippet_short = (m["snippet"][:120] + "…") if len(m["snippet"]) > 120 else m["snippet"]
+        blocks.append(
+            f"<blockquote>"
+            f"<b>#{idx} • {html.escape(m['subject'] or '(Không có tiêu đề)')}</b>\n"
+            f"{code_line}"
+            f"👤 <code>{html.escape(m['sender'])}</code>\n"
+            f"🕒 {html.escape(m['time'])}\n"
+            f"<i>{html.escape(snippet_short)}</i>"
+            f"</blockquote>"
+        )
+    return "\n".join(blocks)
+
+
 async def auto_check_live_loop(bot):
     """Vòng lặp nền: tự động kiểm tra live/die kho FB mỗi 30 phút và báo Admin nếu có acc DIE."""
     await asyncio.sleep(60)  # Chờ bot khởi động ổn định 1 phút rồi mới chạy lần đầu
@@ -1015,11 +1243,14 @@ def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🟢 Check Live FB", callback_data="check_live"),
         ],
         [
+            InlineKeyboardButton("📩 Đọc Mail", callback_data="read_mail"),
+            InlineKeyboardButton("🧰 Thuê Tool", callback_data="rent_tool"),
+        ],
+        [
             InlineKeyboardButton("📖 Hướng dẫn", callback_data="guide"),
             InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
         ],
         [
-            InlineKeyboardButton("🧰 Thuê Tool", callback_data="rent_tool"),
             InlineKeyboardButton("💬 Hỗ trợ", callback_data="support"),
         ],
     ]
@@ -1359,6 +1590,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "support",
         "reg_fb",
         "rent_tool",
+        "read_mail",
         "guide",
         "get_2fa",
                 "admin_stats",
@@ -1376,6 +1608,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("awaiting_warranty_oid", None)
         context.user_data.pop("awaiting_check_live", None)
         context.user_data.pop("awaiting_recharge_amount", None)
+        context.user_data.pop("awaiting_mail_read", None)
         ensure_user(user_id, user.full_name)
         await safe_edit_or_send(
             update, context, home_text(user.first_name, user_id), home_keyboard(user_id)
@@ -2601,6 +2834,63 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception:
             pass
+
+    elif data == "read_mail":
+        context.user_data["awaiting_mail_read"] = True
+        text = (
+            "📩 <b>ĐỌC HỘP THƯ HOTMAIL / OUTLOOK (OAuth2)</b>\n\n"
+            "Gửi chuỗi tài khoản mail theo định dạng:\n"
+            "<code>email|password|refresh_token|client_id</code>\n\n"
+            "<i>💡 Có thể dán nguyên dòng acc TikTok vừa mua, bot sẽ tự tách 4 trường đầu và tự lấy mã OTP mới nhất!</i>"
+        )
+        await safe_edit_or_send(
+            update,
+            context,
+            text,
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+            ]),
+        )
+
+    elif data == "mail_refresh":
+        creds = context.user_data.get("last_mail_creds")
+        if not creds:
+            await safe_edit_or_send(
+                update,
+                context,
+                "⚠️ Chưa có thông tin mail gần nhất. Vui lòng gửi lại chuỗi mail.",
+                InlineKeyboardMarkup([[InlineKeyboardButton("📩 Nhập mail khác", callback_data="read_mail")]]),
+            )
+            return
+        addr, _pw, rt, cid = creds
+        await safe_edit_or_send(
+            update,
+            context,
+            f"⏳ Đang tải lại hộp thư <code>{html.escape(addr)}</code>...",
+            None,
+        )
+        msgs, err = await fetch_hotmail_messages_oauth2(addr, rt, cid, limit=5)
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Tải lại hộp thư", callback_data="mail_refresh")],
+            [
+                InlineKeyboardButton("📩 Đọc mail khác", callback_data="read_mail"),
+                InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
+            ],
+        ])
+        if err:
+            await safe_edit_or_send(
+                update,
+                context,
+                f"❌ <b>Không đọc được hộp thư:</b>\n<code>{html.escape(err)}</code>",
+                kb,
+            )
+        else:
+            await safe_edit_or_send(
+                update,
+                context,
+                format_mail_results_html(addr, msgs),
+                kb,
+            )
 
     elif data == "rent_tool":
         balance = get_user_balance(user_id)
@@ -3998,6 +4288,42 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get("awaiting_mail_read"):
+        msg = update.effective_message
+        creds = parse_mail_credentials(msg.text or "")
+        if not creds:
+            await msg.reply_text(
+                "❌ Sai định dạng! Vui lòng gửi đúng:\n"
+                "<code>email|password|refresh_token|client_id</code>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Huỷ", callback_data="home")]]),
+            )
+            return
+        addr, pw, rt, cid = creds
+        context.user_data.pop("awaiting_mail_read", None)
+        context.user_data["last_mail_creds"] = (addr, pw, rt, cid)
+        wait_msg = await msg.reply_text(
+            f"⏳ Đang đọc hộp thư <code>{html.escape(addr)}</code>...",
+            parse_mode="HTML",
+        )
+        msgs, err = await fetch_hotmail_messages_oauth2(addr, rt, cid, limit=5)
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Tải lại hộp thư", callback_data="mail_refresh")],
+            [
+                InlineKeyboardButton("📩 Đọc mail khác", callback_data="read_mail"),
+                InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
+            ],
+        ])
+        if err:
+            out_txt = f"❌ <b>Không đọc được hộp thư:</b>\n<code>{html.escape(err)}</code>"
+        else:
+            out_txt = format_mail_results_html(addr, msgs)
+        try:
+            await wait_msg.edit_text(out_txt, parse_mode="HTML", reply_markup=kb)
+        except Exception:
+            await msg.reply_text(out_txt, parse_mode="HTML", reply_markup=kb)
+        return
+
     if context.user_data.get("awaiting_recharge_amount"):
         msg = update.effective_message
         user_id = update.effective_user.id
@@ -4472,6 +4798,50 @@ async def handle_guide_video(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
 
 
+async def cmd_read_mail(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = " ".join(context.args).strip()
+    if not raw:
+        context.user_data["awaiting_mail_read"] = True
+        await update.message.reply_text(
+            "📩 <b>ĐỌC HỘP THƯ HOTMAIL / OUTLOOK (OAuth2)</b>\n\n"
+            "Gửi chuỗi tài khoản mail theo định dạng:\n"
+            "<code>email|password|refresh_token|client_id</code>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Trang chủ", callback_data="home")]]),
+        )
+        return
+    creds = parse_mail_credentials(raw)
+    if not creds:
+        await update.message.reply_text(
+            "❌ Sai định dạng! Dùng:\n<code>/docmail email|password|refresh_token|client_id</code>",
+            parse_mode="HTML",
+        )
+        return
+    addr, pw, rt, cid = creds
+    context.user_data["last_mail_creds"] = (addr, pw, rt, cid)
+    wait_msg = await update.message.reply_text(
+        f"⏳ Đang đọc hộp thư <code>{html.escape(addr)}</code>...",
+        parse_mode="HTML",
+    )
+    msgs, err = await fetch_hotmail_messages_oauth2(addr, rt, cid, limit=5)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Tải lại hộp thư", callback_data="mail_refresh")],
+        [
+            InlineKeyboardButton("📩 Đọc mail khác", callback_data="read_mail"),
+            InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
+        ],
+    ])
+    out_txt = (
+        f"❌ <b>Không đọc được hộp thư:</b>\n<code>{html.escape(err)}</code>"
+        if err
+        else format_mail_results_html(addr, msgs)
+    )
+    try:
+        await wait_msg.edit_text(out_txt, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        await update.message.reply_text(out_txt, parse_mode="HTML", reply_markup=kb)
+
+
 async def cmd_get_2fa(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Lệnh nhanh lấy mã 2FA: /2fa <KEY_2FA>"""
     msg = update.effective_message
@@ -4798,6 +5168,7 @@ async def main():
     app.add_handler(CommandHandler("setvideo", admin_set_video_cmd))
     app.add_handler(CommandHandler("xoavideo", admin_delete_video_cmd))
     app.add_handler(CommandHandler("2fa", cmd_get_2fa))
+    app.add_handler(CommandHandler("docmail", cmd_read_mail))
     app.add_handler(CommandHandler("thongke", admin_stats_cmd))
     app.add_handler(CommandHandler("checklive", cmd_check_live))
     app.add_handler(CommandHandler("checkkho", admin_check_stock_live_cmd))
