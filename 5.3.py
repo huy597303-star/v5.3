@@ -3082,40 +3082,79 @@ async def admin_import_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def admin_add_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
         return
-    text_input = " ".join(context.args)
-    if "|" not in text_input:
+
+    raw_msg = (update.message.text or "").strip()
+    # Giữ nguyên xuống dòng từ tin nhắn gốc, tách tiền tố /themacc trên từng dòng nếu có
+    cleaned_lines = []
+    for line in raw_msg.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.lower().startswith("/themacc"):
+            s = re.sub(r"^/themacc(?:@\w+)?\s*", "", s, flags=re.IGNORECASE).strip()
+        if s and "|" in s:
+            cleaned_lines.append(s)
+
+    if not cleaned_lines:
         await update.message.reply_text(
-            "❌ Sai cú pháp! Dùng:\n<code>/themacc Tên sản phẩm | Thông_tin_acc</code>",
+            "❌ Sai cú pháp! Dùng 1 hoặc nhiều dòng:\n"
+            "<code>/themacc Tên sản phẩm | Thông_tin_acc</code>\n\n"
+            "💡 <i>Có thể dán nhiều dòng cùng lúc ngay sau <code>/themacc</code>, bot tự lọc trùng!</i>",
             parse_mode="HTML",
         )
         return
 
-    product_name, raw_info = text_input.split("|", 1)
-    product_name = product_name.strip()
-    account_info = clean_account_info(raw_info)
-    if not product_name or not account_info:
-        await update.message.reply_text("❌ Tên sản phẩm và thông tin acc không được để trống!")
+    # Trường hợp thêm 1 tài khoản duy nhất (giữ phản hồi chi tiết như cũ)
+    if len(cleaned_lines) == 1:
+        product_name, raw_info = cleaned_lines[0].split("|", 1)
+        product_name = product_name.strip()
+        account_info = clean_account_info(raw_info)
+        if not product_name or not account_info:
+            await update.message.reply_text("❌ Tên sản phẩm và thông tin acc không được để trống!")
+            return
+
+        c_key = canonical_account_key(account_info)
+        with get_db() as conn:
+            for r in conn.execute("SELECT status, account_info FROM accounts").fetchall():
+                if canonical_account_key(r["account_info"]) == c_key:
+                    await update.message.reply_text(
+                        f"⚠️ <b>Tài khoản đã tồn tại trong kho ({r['status']})!</b>\n"
+                        f"Không thêm để tránh trùng / thất thoát acc: <code>{html.escape(c_key)}</code>",
+                        parse_mode="HTML",
+                    )
+                    return
+            for r in conn.execute("SELECT account_info FROM orders").fetchall():
+                if canonical_account_key(r["account_info"]) == c_key:
+                    await update.message.reply_text(
+                        f"⚠️ <b>Tài khoản đã từng bán (trong lịch sử đơn)!</b>\n"
+                        f"Không thêm lại để tránh trùng / thất thoát acc: <code>{html.escape(c_key)}</code>",
+                        parse_mode="HTML",
+                    )
+                    return
+            conn.execute(
+                "INSERT INTO accounts (product_name, account_info, status) VALUES (?, ?, 'AVAILABLE')",
+                (product_name, account_info),
+            )
+
+        await update.message.reply_text(
+            f"✅ <b>Thêm tài khoản thành công!</b>\n\n"
+            f"📌 <b>Sản phẩm:</b> {html.escape(product_name)}\n"
+            f"📋 <b>Thông tin:</b> <code>{html.escape(account_info)}</code>",
+            parse_mode="HTML",
+        )
         return
 
-    c_key = canonical_account_key(account_info)
-    with get_db() as conn:
-        for r in conn.execute("SELECT status, account_info FROM accounts").fetchall():
-            if canonical_account_key(r["account_info"]) == c_key:
-                await update.message.reply_text(
-                    f"⚠️ <b>Tài khoản đã tồn tại trong kho ({r['status']})!</b>\n"
-                    f"Không thêm để tránh trùng / thất thoát acc: <code>{html.escape(c_key)}</code>",
-                    parse_mode="HTML",
-                )
-                return
-        conn.execute(
-            "INSERT INTO accounts (product_name, account_info, status) VALUES (?, ?, 'AVAILABLE')",
-            (product_name, account_info),
-        )
-
+    # Trường hợp dán nhiều dòng cùng lúc (import hàng loạt qua chat)
+    added, skipped, added_by_product = import_accounts_from_text("\n".join(cleaned_lines))
+    detail_lines = [
+        f"• <b>{html.escape(p)}</b>: +{cnt} acc"
+        for p, cnt in added_by_product.items()
+    ]
+    detail_text = ("\n" + "\n".join(detail_lines)) if detail_lines else ""
     await update.message.reply_text(
-        f"✅ <b>Thêm tài khoản thành công!</b>\n\n"
-        f"📌 <b>Sản phẩm:</b> {html.escape(product_name)}\n"
-        f"📋 <b>Thông tin:</b> <code>{html.escape(account_info)}</code>",
+        f"✅ <b>Import hàng loạt qua chat hoàn tất!</b>\n"
+        f"➕ Đã thêm mới: <b>{added}</b> tài khoản\n"
+        f"⏭ Tự bỏ qua (trùng / đã bán): <b>{skipped}</b>{detail_text}",
         parse_mode="HTML",
     )
 
