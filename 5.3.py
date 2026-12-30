@@ -1084,38 +1084,28 @@ def build_recharge_view(user_id: int, amount: int = 0):
     if amount > 0:
         qr_url += f"&amount={amount}"
 
-    if amount > 0:
-        amount_line = f"💵 <b>Số tiền:</b> <code>{fmt_vnd(amount)}</code>\n"
-    else:
-        amount_line = "💵 <b>Số tiền:</b> <i>Tuỳ ý (chọn mức bên dưới để tạo QR gắn sẵn)</i>\n"
+    amt_val = f"<code>{fmt_vnd(amount)}</code>" if amount > 0 else "<i>Tuỳ ý</i>"
 
     if len(BANK_ACCOUNTS) == 1:
         b = BANK_ACCOUNTS[0]
         banks_text = (
-            f"🏦 <b>Ngân hàng:</b> {html.escape(b['display_name'])}\n"
-            f"💳 <b>STK:</b> <code>{b['account_no']}</code>\n"
-            f"👤 <b>Chủ TK:</b> {html.escape(b['account_name'])}"
+            f"🏦 <b>{html.escape(b['display_name'])}</b> | <code>{b['account_no']}</code>\n"
+            f"👤 {html.escape(b['account_name'])}"
         )
     else:
         bank_blocks = [
-            f"<b>{idx}. {html.escape(b['display_name'])}</b>\n"
-            f"   💳 STK: <code>{b['account_no']}</code>\n"
-            f"   👤 Chủ TK: {html.escape(b['account_name'])}"
-            for idx, b in enumerate(BANK_ACCOUNTS, start=1)
+            f"🏦 <b>{html.escape(b['display_name'])}</b> | <code>{b['account_no']}</code> ({html.escape(b['account_name'])})"
+            for b in BANK_ACCOUNTS
         ]
-        banks_text = "\n\n".join(bank_blocks)
+        banks_text = "\n".join(bank_blocks)
 
     caption = (
-        f"💳 <b>NẠP TIỀN TỰ ĐỘNG 24/7</b>\n"
-        f"👛 Số dư hiện tại: <b>{fmt_vnd(balance)}</b>\n\n"
+        f"💳 <b>NẠP TIỀN 24/7</b> • Số dư: <b>{fmt_vnd(balance)}</b>\n"
         f"<blockquote>"
         f"{banks_text}\n"
-        f"{amount_line}"
-        f"📝 <b>Nội dung (bắt buộc):</b> <code>{memo}</code>"
-        f"</blockquote>\n\n"
-        f"1️⃣ Quét mã VietQR hoặc chạm vào STK / nội dung để copy\n"
-        f"2️⃣ Chuyển <b>đúng nội dung</b> để hệ thống khớp tự động\n"
-        f"3️⃣ Chờ 5–30 giây • Chưa cộng hãy bấm <b>Gửi bill</b>"
+        f"💵 {amt_val} • 📝 <code>{memo}</code> <i>(bắt buộc)</i>"
+        f"</blockquote>\n"
+        f"<i>Chạm STK/nội dung để copy • Tự động 5–30s • Lỗi bấm Gửi bill</i>"
     )
 
     def _amt_btn(val: int, label: str):
