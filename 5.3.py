@@ -264,6 +264,18 @@ def init_db():
             )
             """
         )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS feedbacks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                user_name TEXT DEFAULT '',
+                rating INTEGER NOT NULL,
+                comment TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
 
         # Nâng cấp schema cũ nếu người dùng đã có sẵn bot_store.db từ bản trước
         user_cols = {r["name"] for r in cursor.execute("PRAGMA table_info(users)")}
@@ -1106,6 +1118,71 @@ async def fetch_random_avatar_bytes(mode: str = "face") -> tuple:
     return None, "", ""
 
 
+def _mask_display_name(name: str, user_id: int) -> str:
+    s = (name or "").strip()
+    if not s:
+        return f"Khách #{str(user_id)[-4:]}"
+    if len(s) <= 2:
+        return s[0] + "*"
+    return s[:2] + "***" + (s[-1] if len(s) > 4 else "")
+
+
+def save_feedback_entry(user_id: int, user_name: str, rating: int, comment: str) -> int:
+    rating = max(1, min(5, int(rating)))
+    clean_comment = (comment or "").strip()[:300]
+    with get_db() as conn:
+        cur = conn.execute(
+            "INSERT INTO feedbacks (user_id, user_name, rating, comment) VALUES (?, ?, ?, ?)",
+            (user_id, (user_name or "").strip()[:60], rating, clean_comment),
+        )
+        return cur.lastrowid
+
+
+def build_feedback_view(limit: int = 6) -> tuple:
+    with get_db() as conn:
+        stats = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(AVG(rating), 0) AS avg_r FROM feedbacks"
+        ).fetchone()
+        rows = conn.execute(
+            "SELECT id, user_id, user_name, rating, comment, created_at FROM feedbacks ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+    cnt = int(stats["cnt"]) if stats else 0
+    avg_r = float(stats["avg_r"]) if stats and cnt > 0 else 0.0
+
+    if cnt == 0:
+        text = (
+            "⭐ <b>ĐÁNH GIÁ &amp; FEEDBACK KHÁCH HÀNG</b>\n\n"
+            "<i>Chưa có đánh giá nào. Hãy là người đầu tiên chia sẻ trải nghiệm nhé!</i>"
+        )
+    else:
+        lines = [
+            f"⭐ <b>ĐÁNH GIÁ &amp; FEEDBACK KHÁCH HÀNG</b>",
+            f"📊 Điểm trung bình: <b>{avg_r:.1f}/5.0</b> ({cnt} lượt đánh giá)\n",
+        ]
+        for r in rows:
+            stars = "⭐" * max(1, min(5, int(r["rating"])))
+            who = html.escape(_mask_display_name(r["user_name"], r["user_id"]))
+            cmt = (r["comment"] or "").strip()
+            cmt_line = f"\n<i>{html.escape(cmt)}</i>" if cmt else ""
+            raw_ts = str(r["created_at"] or "")
+            ts_vn = _fmt_mail_time_vn(raw_ts.replace(" ", "T") + "Z") if raw_ts else ""
+            lines.append(
+                f"<blockquote>"
+                f"{stars} — <b>{who}</b> <i>(#{r['id']})</i>{cmt_line}\n"
+                f"🕒 {html.escape(ts_vn)}"
+                f"</blockquote>"
+            )
+        text = "\n".join(lines)
+
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✍️ Gửi đánh giá / Feedback", callback_data="fb_new")],
+        [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+    ])
+    return text, kb
+
+
 async def auto_check_live_loop(bot):
     """Vòng lặp nền: tự động kiểm tra live/die kho FB mỗi 30 phút và báo Admin nếu có acc DIE."""
     await asyncio.sleep(60)  # Chờ bot khởi động ổn định 1 phút rồi mới chạy lần đầu
@@ -1456,6 +1533,9 @@ def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("📖 Hướng dẫn", callback_data="guide"),
             InlineKeyboardButton("💬 Hỗ trợ", callback_data="support"),
         ],
+        [
+            InlineKeyboardButton("⭐ Đánh giá & Feedback", callback_data="feedback_menu"),
+        ],
     ]
     if user_id in ADMIN_IDS:
         rows.append([InlineKeyboardButton("🛠 Bảng quản trị", callback_data="admin_panel")])
@@ -1796,6 +1876,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "utils_menu",
         "random_avatar",
         "get_uid",
+        "feedback_menu",
         "rent_tool",
         "read_mail",
         "guide",
@@ -1817,6 +1898,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("awaiting_recharge_amount", None)
         context.user_data.pop("awaiting_mail_read", None)
         context.user_data.pop("awaiting_get_uid", None)
+        context.user_data.pop("awaiting_fb_comment", None)
+        context.user_data.pop("pending_fb_rating", None)
         ensure_user(user_id, user.full_name)
         await safe_edit_or_send(
             update, context, home_text(user.first_name, user_id), home_keyboard(user_id)
@@ -3042,6 +3125,78 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception:
             pass
+
+    elif data == "feedback_menu":
+        context.user_data.pop("awaiting_fb_comment", None)
+        context.user_data.pop("pending_fb_rating", None)
+        text, kb = build_feedback_view(limit=6)
+        await safe_edit_or_send(update, context, text, kb)
+
+    elif data == "fb_new":
+        context.user_data.pop("awaiting_fb_comment", None)
+        context.user_data.pop("pending_fb_rating", None)
+        text = (
+            "✍️ <b>GỬI ĐÁNH GIÁ / FEEDBACK</b>\n\n"
+            "Chọn số sao bạn muốn đánh giá trải nghiệm mua hàng tại shop:"
+        )
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("⭐ 1", callback_data="fb_rate|1"),
+                InlineKeyboardButton("⭐ 2", callback_data="fb_rate|2"),
+                InlineKeyboardButton("⭐ 3", callback_data="fb_rate|3"),
+                InlineKeyboardButton("⭐ 4", callback_data="fb_rate|4"),
+                InlineKeyboardButton("⭐ 5", callback_data="fb_rate|5"),
+            ],
+            [InlineKeyboardButton("🔙 Quay lại", callback_data="feedback_menu")],
+        ])
+        await safe_edit_or_send(update, context, text, kb)
+
+    elif data.startswith("fb_rate|"):
+        try:
+            rating = max(1, min(5, int(data.split("|", 1)[1])))
+        except ValueError:
+            rating = 5
+        context.user_data["pending_fb_rating"] = rating
+        context.user_data["awaiting_fb_comment"] = True
+        stars = "⭐" * rating
+        text = (
+            f"{stars} <b>Bạn đã chọn {rating}/5 sao!</b>\n\n"
+            f"Gửi nhận xét / góp ý của bạn ngay trong tin nhắn tiếp theo\n"
+            f"<i>(hoặc bấm nút bên dưới để gửi không kèm nội dung).</i>"
+        )
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Gửi không kèm nhận xét", callback_data="fb_submit_empty")],
+            [InlineKeyboardButton("❌ Huỷ", callback_data="feedback_menu")],
+        ])
+        await safe_edit_or_send(update, context, text, kb)
+
+    elif data == "fb_submit_empty":
+        rating = int(context.user_data.pop("pending_fb_rating", 5))
+        context.user_data.pop("awaiting_fb_comment", None)
+        fb_id = save_feedback_entry(user_id, user.full_name or user.first_name or "", rating, "")
+        stars = "⭐" * rating
+        for admin_id in ADMIN_IDS:
+            try:
+                await context.bot.send_message(
+                    chat_id=admin_id,
+                    text=(
+                        f"⭐ <b>FEEDBACK MỚI #{fb_id}</b>\n"
+                        f"👤 {html.escape(user.full_name or 'Khách')} (<code>{user_id}</code>)\n"
+                        f"🏅 Đánh giá: {stars} ({rating}/5)"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        await safe_edit_or_send(
+            update,
+            context,
+            f"✅ <b>Cảm ơn bạn đã đánh giá {stars}!</b>\nGóp ý của bạn giúp shop phục vụ tốt hơn mỗi ngày.",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("⭐ Xem tất cả đánh giá", callback_data="feedback_menu")],
+                [InlineKeyboardButton("🏠 Trang chủ", callback_data="home")],
+            ]),
+        )
 
     elif data == "utils_menu":
         context.user_data.pop("awaiting_2fa_key", None)
@@ -4655,6 +4810,39 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get("awaiting_fb_comment"):
+        msg = update.effective_message
+        user = update.effective_user
+        rating = int(context.user_data.pop("pending_fb_rating", 5))
+        context.user_data.pop("awaiting_fb_comment", None)
+        comment = (msg.text or "").strip()[:300]
+        fb_id = save_feedback_entry(user.id, user.full_name or user.first_name or "", rating, comment)
+        stars = "⭐" * rating
+        for admin_id in ADMIN_IDS:
+            try:
+                await context.bot.send_message(
+                    chat_id=admin_id,
+                    text=(
+                        f"⭐ <b>FEEDBACK MỚI #{fb_id}</b>\n"
+                        f"👤 {html.escape(user.full_name or 'Khách')} (<code>{user.id}</code>)\n"
+                        f"🏅 Đánh giá: {stars} ({rating}/5)\n"
+                        f"💬 <i>{html.escape(comment)}</i>"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        await msg.reply_text(
+            f"✅ <b>Cảm ơn bạn đã gửi đánh giá {stars}!</b>\n"
+            f"<blockquote><i>{html.escape(comment)}</i></blockquote>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⭐ Xem đánh giá", callback_data="feedback_menu")],
+                [InlineKeyboardButton("🏠 Trang chủ", callback_data="home")],
+            ]),
+        )
+        return
+
     if context.user_data.get("awaiting_get_uid"):
         msg = update.effective_message
         raw_lines = [ln.strip() for ln in (msg.text or "").splitlines() if ln.strip()][:10]
@@ -5195,6 +5383,26 @@ async def handle_guide_video(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
 
 
+async def admin_delete_feedback_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if not context.args:
+        await update.message.reply_text("❌ Dùng: <code>/xoafb ID</code>", parse_mode="HTML")
+        return
+    try:
+        fb_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("❌ ID phải là số nguyên!")
+        return
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM feedbacks WHERE id = ?", (fb_id,))
+        deleted = cur.rowcount
+    if deleted:
+        await update.message.reply_text(f"✅ Đã xoá feedback <b>#{fb_id}</b>.", parse_mode="HTML")
+    else:
+        await update.message.reply_text(f"ℹ️ Không tìm thấy feedback #{fb_id}.")
+
+
 async def cmd_get_uid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     raw = " ".join(context.args).strip()
     if not raw:
@@ -5595,6 +5803,7 @@ async def main():
     app.add_handler(CommandHandler("2fa", cmd_get_2fa))
     app.add_handler(CommandHandler("docmail", cmd_read_mail))
     app.add_handler(CommandHandler("getuid", cmd_get_uid))
+    app.add_handler(CommandHandler("xoafb", admin_delete_feedback_cmd))
     app.add_handler(CommandHandler("thongke", admin_stats_cmd))
     app.add_handler(CommandHandler("checklive", cmd_check_live))
     app.add_handler(CommandHandler("checkkho", admin_check_stock_live_cmd))
