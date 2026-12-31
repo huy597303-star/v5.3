@@ -959,6 +959,56 @@ def _mail_result_kb(limit: int = 1) -> InlineKeyboardMarkup:
     ])
 
 
+async def fetch_random_avatar_bytes(mode: str = "face") -> tuple:
+    """
+    Tải ảnh avatar ngẫu nhiên:
+    - mode='face': ảnh khuôn mặt AI từ thispersondoesnotexist.com (fallback sang DiceBear).
+    - mode='cartoon': ảnh avatar hoạt hình ngẫu nhiên từ DiceBear.
+    Trả về: (bytes_or_None, label, ext)
+    """
+    seed = f"{int(time.time() * 1000)}_{os.urandom(3).hex()}"
+    if mode == "cartoon":
+        urls = [
+            (
+                f"https://api.dicebear.com/9.x/avataaars/png?seed={seed}&size=512",
+                "Avatar hoạt hình",
+            ),
+            (
+                f"https://api.dicebear.com/9.x/personas/png?seed={seed}&size=512",
+                "Avatar minh hoạ",
+            ),
+        ]
+    else:
+        urls = [
+            (
+                f"https://thispersondoesnotexist.com/?t={seed}",
+                "Ảnh người AI (ngẫu nhiên)",
+            ),
+            (
+                f"https://api.dicebear.com/9.x/personas/png?seed={seed}&size=512",
+                "Avatar minh hoạ (dự phòng)",
+            ),
+        ]
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Cache-Control": "no-cache",
+    }
+    timeout = aiohttp.ClientTimeout(total=12)
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        for url, label in urls:
+            try:
+                async with session.get(url) as resp:
+                    if resp.status == 200:
+                        data = await resp.read()
+                        ext = _detect_img_ext(data) or "jpg"
+                        if len(data) > 1000:
+                            return data, label, ext
+            except Exception as e:
+                logger.warning(f"Lỗi tải random avatar [{label}]: {e}")
+    return None, "", ""
+
+
 async def auto_check_live_loop(bot):
     """Vòng lặp nền: tự động kiểm tra live/die kho FB mỗi 30 phút và báo Admin nếu có acc DIE."""
     await asyncio.sleep(60)  # Chờ bot khởi động ổn định 1 phút rồi mới chạy lần đầu
@@ -1298,15 +1348,11 @@ def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("💵 Nạp tiền", callback_data="recharge"),
         ],
         [
-            InlineKeyboardButton("👤 Tài khoản", callback_data="me"),
             InlineKeyboardButton("🧰 Thuê dịch vụ", callback_data="services_menu"),
+            InlineKeyboardButton("🛠 Tool tiện ích", callback_data="utils_menu"),
         ],
         [
-            InlineKeyboardButton("🔐 Lấy mã 2FA", callback_data="get_2fa"),
-            InlineKeyboardButton("🟢 Check Live FB", callback_data="check_live"),
-        ],
-        [
-            InlineKeyboardButton("📩 Đọc Mail", callback_data="read_mail"),
+            InlineKeyboardButton("👤 Tài khoản", callback_data="me"),
             InlineKeyboardButton("📜 Lịch sử", callback_data="history_orders"),
         ],
         [
@@ -1650,6 +1696,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "support",
         "reg_fb",
         "services_menu",
+        "utils_menu",
+        "random_avatar",
         "rent_tool",
         "read_mail",
         "guide",
@@ -2895,6 +2943,87 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception:
             pass
+
+    elif data == "utils_menu":
+        context.user_data.pop("awaiting_2fa_key", None)
+        context.user_data.pop("awaiting_check_live", None)
+        context.user_data.pop("awaiting_mail_read", None)
+        text = (
+            f"🛠 <b>TOOL TIỆN ÍCH (MIỄN PHÍ)</b>\n\n"
+            f"<blockquote>"
+            f"🔐 <b>Lấy mã 2FA</b> — Tạo mã OTP 6 số từ khoá Base32\n"
+            f"🟢 <b>Check Live FB</b> — Kiểm tra UID sống/chết nhanh\n"
+            f"📩 <b>Đọc Mail</b> — Đọc Hotmail/Outlook OAuth2 (giờ VN)\n"
+            f"🖼 <b>Random Avatar</b> — Tạo ảnh đại diện ngẫu nhiên"
+            f"</blockquote>\n\n"
+            f"<i>Chọn công cụ bạn muốn sử dụng bên dưới:</i>"
+        )
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🔐 Lấy mã 2FA", callback_data="get_2fa"),
+                InlineKeyboardButton("🟢 Check Live FB", callback_data="check_live"),
+            ],
+            [
+                InlineKeyboardButton("📩 Đọc Mail", callback_data="read_mail"),
+                InlineKeyboardButton("🖼 Random Avatar", callback_data="random_avatar"),
+            ],
+            [
+                InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
+            ],
+        ])
+        await safe_edit_or_send(update, context, text, kb)
+
+    elif data == "random_avatar" or data.startswith("random_avatar|"):
+        mode = data.split("|", 1)[1] if "|" in data else "face"
+        if mode not in ("face", "cartoon"):
+            mode = "face"
+        try:
+            await context.bot.send_chat_action(chat_id=user_id, action="upload_photo")
+        except Exception:
+            pass
+        img_bytes, label, ext = await fetch_random_avatar_bytes(mode)
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("👤 Ảnh người AI", callback_data="random_avatar|face"),
+                InlineKeyboardButton("🎨 Hoạt hình", callback_data="random_avatar|cartoon"),
+            ],
+            [
+                InlineKeyboardButton("🔙 Tool tiện ích", callback_data="utils_menu"),
+                InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
+            ],
+        ])
+        if not img_bytes:
+            await safe_edit_or_send(
+                update,
+                context,
+                "❌ Không tải được ảnh avatar lúc này. Bạn thử bấm lại sau vài giây nhé!",
+                kb,
+            )
+            return
+        bio = io.BytesIO(img_bytes)
+        bio.name = f"avatar_{mode}_{int(time.time())}.{ext}"
+        caption = f"🖼 <b>{html.escape(label)}</b>\n<i>Bấm nút bên dưới để đổi ảnh khác hoặc lưu về máy.</i>"
+        try:
+            await context.bot.send_photo(
+                chat_id=user_id,
+                photo=bio,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+            if query.message:
+                try:
+                    await query.message.delete()
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.error(f"Lỗi gửi ảnh random avatar: {e}")
+            await safe_edit_or_send(
+                update,
+                context,
+                "❌ Gửi ảnh thất bại. Vui lòng thử lại!",
+                kb,
+            )
 
     elif data == "read_mail":
         context.user_data["awaiting_mail_read"] = True
