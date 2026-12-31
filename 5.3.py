@@ -961,51 +961,72 @@ def _mail_result_kb(limit: int = 1) -> InlineKeyboardMarkup:
 
 async def fetch_random_avatar_bytes(mode: str = "face") -> tuple:
     """
-    Tải ảnh avatar ngẫu nhiên:
-    - mode='face': ảnh khuôn mặt AI từ thispersondoesnotexist.com (fallback sang DiceBear).
-    - mode='cartoon': ảnh avatar hoạt hình ngẫu nhiên từ DiceBear.
+    Tải ảnh avatar ngẫu nhiên (chỉ chấp nhận bytes ảnh PNG/JPEG thật, bỏ qua HTML/Cloudflare).
+    - mode='face': thispersondoesnotexist.com -> randomuser.me -> DiceBear personas.
+    - mode='cartoon': DiceBear avataaars -> DiceBear bottts.
     Trả về: (bytes_or_None, label, ext)
     """
     seed = f"{int(time.time() * 1000)}_{os.urandom(3).hex()}"
-    if mode == "cartoon":
-        urls = [
-            (
-                f"https://api.dicebear.com/9.x/avataaars/png?seed={seed}&size=512",
-                "Avatar hoạt hình",
-            ),
-            (
-                f"https://api.dicebear.com/9.x/personas/png?seed={seed}&size=512",
-                "Avatar minh hoạ",
-            ),
-        ]
-    else:
-        urls = [
-            (
-                f"https://thispersondoesnotexist.com/?t={seed}",
-                "Ảnh người AI (ngẫu nhiên)",
-            ),
-            (
-                f"https://api.dicebear.com/9.x/personas/png?seed={seed}&size=512",
-                "Avatar minh hoạ (dự phòng)",
-            ),
-        ]
-
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Cache-Control": "no-cache",
     }
     timeout = aiohttp.ClientTimeout(total=12)
+
+    async def _get_valid_img(session: aiohttp.ClientSession, url: str):
+        async with session.get(url) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if resp.status != 200 or ("text/html" in ctype):
+                return None, None
+            data = await resp.read()
+            ext = _detect_img_ext(data)
+            if ext in ("jpg", "jpeg", "png") and len(data) > 1000:
+                return data, ext
+        return None, None
+
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-        for url, label in urls:
+        if mode == "cartoon":
+            for url, label in (
+                (f"https://api.dicebear.com/9.x/avataaars/png?seed={seed}&size=512", "Avatar hoạt hình"),
+                (f"https://api.dicebear.com/9.x/bottts/png?seed={seed}&size=512", "Avatar robot ngẫu nhiên"),
+            ):
+                try:
+                    data, ext = await _get_valid_img(session, url)
+                    if data:
+                        return data, label, ext
+                except Exception as e:
+                    logger.warning(f"Lỗi tải random avatar [{label}]: {e}")
+        else:
+            # 1) Thử thispersondoesnotexist (chỉ nhận nếu là JPEG/PNG thật)
             try:
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        data = await resp.read()
-                        ext = _detect_img_ext(data) or "jpg"
-                        if len(data) > 1000:
-                            return data, label, ext
+                data, ext = await _get_valid_img(session, f"https://thispersondoesnotexist.com/?t={seed}")
+                if data:
+                    return data, "Ảnh người AI (ngẫu nhiên)", ext
             except Exception as e:
-                logger.warning(f"Lỗi tải random avatar [{label}]: {e}")
+                logger.warning(f"Lỗi tải thispersondoesnotexist: {e}")
+
+            # 2) Fallback ổn định trên Railway: randomuser.me
+            try:
+                async with session.get("https://randomuser.me/api/?inc=picture&noinfo") as resp:
+                    if resp.status == 200:
+                        j = await resp.json(content_type=None)
+                        pic_url = (j.get("results") or [{}])[0].get("picture", {}).get("large", "")
+                        if pic_url:
+                            data, ext = await _get_valid_img(session, pic_url)
+                            if data:
+                                return data, "Ảnh đại diện ngẫu nhiên", ext
+            except Exception as e:
+                logger.warning(f"Lỗi tải randomuser.me: {e}")
+
+            # 3) Fallback cuối: DiceBear personas (PNG)
+            try:
+                data, ext = await _get_valid_img(
+                    session, f"https://api.dicebear.com/9.x/personas/png?seed={seed}&size=512"
+                )
+                if data:
+                    return data, "Avatar chân dung (dự phòng)", ext
+            except Exception as e:
+                logger.warning(f"Lỗi tải DiceBear personas: {e}")
     return None, "", ""
 
 
@@ -3001,12 +3022,15 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         bio = io.BytesIO(img_bytes)
-        bio.name = f"avatar_{mode}_{int(time.time())}.{ext}"
+        fname = f"avatar_{mode}_{int(time.time())}.{ext}"
+        bio.name = fname
+        bio.seek(0)
         caption = f"🖼 <b>{html.escape(label)}</b>\n<i>Bấm nút bên dưới để đổi ảnh khác hoặc lưu về máy.</i>"
         try:
             await context.bot.send_photo(
                 chat_id=user_id,
                 photo=bio,
+                filename=fname,
                 caption=caption,
                 parse_mode="HTML",
                 reply_markup=kb,
