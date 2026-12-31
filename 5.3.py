@@ -959,6 +959,82 @@ def _mail_result_kb(limit: int = 1) -> InlineKeyboardMarkup:
     ])
 
 
+def extract_uid_from_url_or_text(raw: str) -> str:
+    """Tách nhanh UID số trực tiếp từ URL Facebook (profile.php?id=..., /people/.../id, v.v.)."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    # Dạng số thuần
+    if re.fullmatch(r"\d{8,20}", s):
+        return s
+    # Dạng profile.php?id=...
+    m = re.search(r"[?&]id=(\d{8,20})", s)
+    if m:
+        return m.group(1)
+    # Dạng /people/Ten/1000... hoặc facebook.com/1000...
+    m = re.search(r"/(?:people/[^/]+/)?(\d{10,20})(?:[/?#]|$)", s)
+    if m:
+        return m.group(1)
+    return ""
+
+
+async def resolve_fb_uid(raw_input: str) -> tuple:
+    """
+    Lấy UID Facebook từ link profile/page hoặc username.
+    Trả về: (uid_or_empty, method_note)
+    """
+    s = (raw_input or "").strip()
+    if not s:
+        return "", "Chuỗi trống"
+
+    direct = extract_uid_from_url_or_text(s)
+    if direct:
+        return direct, "Tách trực tiếp từ link"
+
+    url = s
+    if not url.lower().startswith(("http://", "https://")):
+        if "facebook.com" in url.lower() or "fb.com" in url.lower():
+            url = "https://" + url.lstrip("/")
+        else:
+            clean_user = url.lstrip("@").strip("/")
+            url = f"https://www.facebook.com/{clean_user}"
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    patterns = (
+        r"fb://(?:profile|page)/(\d{8,20})",
+        r'"userID"\s*:\s*"(\d{8,20})"',
+        r'"entity_id"\s*:\s*"(\d{8,20})"',
+        r'"pageID"\s*:\s*"(\d{8,20})"',
+        r'"profile_id"\s*:\s*(\d{8,20})',
+        r'"delegate_page"\s*:\s*\{[^}]*"id"\s*:\s*"(\d{8,20})"',
+    )
+    timeout = aiohttp.ClientTimeout(total=12)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.get(url, allow_redirects=True) as resp:
+                final_url = str(resp.url)
+                u_redir = extract_uid_from_url_or_text(final_url)
+                if u_redir:
+                    return u_redir, "Từ link chuyển hướng"
+                html_txt = await resp.text(errors="replace")
+                for pat in patterns:
+                    m = re.search(pat, html_txt)
+                    if m:
+                        return m.group(1), "Tra cứu từ trang FB"
+    except Exception as e:
+        logger.warning(f"Lỗi resolve_fb_uid({url}): {e}")
+        return "", f"Lỗi kết nối ({str(e)[:80]})"
+
+    return "", "Không tìm thấy (link riêng tư / bị FB chặn tra cứu từ server)"
+
+
 async def fetch_random_avatar_bytes(mode: str = "face") -> tuple:
     """
     Tải ảnh avatar ngẫu nhiên (chỉ chấp nhận bytes ảnh PNG/JPEG thật, bỏ qua HTML/Cloudflare).
@@ -1719,6 +1795,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "services_menu",
         "utils_menu",
         "random_avatar",
+        "get_uid",
         "rent_tool",
         "read_mail",
         "guide",
@@ -1739,6 +1816,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("awaiting_check_live", None)
         context.user_data.pop("awaiting_recharge_amount", None)
         context.user_data.pop("awaiting_mail_read", None)
+        context.user_data.pop("awaiting_get_uid", None)
         ensure_user(user_id, user.full_name)
         await safe_edit_or_send(
             update, context, home_text(user.first_name, user_id), home_keyboard(user_id)
@@ -2969,13 +3047,15 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("awaiting_2fa_key", None)
         context.user_data.pop("awaiting_check_live", None)
         context.user_data.pop("awaiting_mail_read", None)
+        context.user_data.pop("awaiting_get_uid", None)
         text = (
             f"🛠 <b>TOOL TIỆN ÍCH (MIỄN PHÍ)</b>\n\n"
             f"<blockquote>"
             f"🔐 <b>Lấy mã 2FA</b> — Tạo mã OTP 6 số từ khoá Base32\n"
             f"🟢 <b>Check Live FB</b> — Kiểm tra UID sống/chết nhanh\n"
             f"📩 <b>Đọc Mail</b> — Đọc Hotmail/Outlook OAuth2 (giờ VN)\n"
-            f"🖼 <b>Random Avatar</b> — Tạo ảnh đại diện ngẫu nhiên"
+            f"🖼 <b>Random Avatar</b> — Tạo ảnh đại diện ngẫu nhiên\n"
+            f"🆔 <b>Get UID FB</b> — Lấy UID từ link profile / page"
             f"</blockquote>\n\n"
             f"<i>Chọn công cụ bạn muốn sử dụng bên dưới:</i>"
         )
@@ -2989,10 +3069,34 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 InlineKeyboardButton("🖼 Random Avatar", callback_data="random_avatar"),
             ],
             [
+                InlineKeyboardButton("🆔 Get UID FB", callback_data="get_uid"),
+            ],
+            [
                 InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
             ],
         ])
         await safe_edit_or_send(update, context, text, kb)
+
+    elif data == "get_uid":
+        context.user_data["awaiting_get_uid"] = True
+        text = (
+            "🆔 <b>GET UID FACEBOOK</b>\n\n"
+            "Gửi link profile, link page hoặc username Facebook (có thể gửi nhiều dòng, tối đa 10 link/lần):\n"
+            "• <code>https://www.facebook.com/profile.php?id=1000...</code>\n"
+            "• <code>https://www.facebook.com/zuck</code>\n"
+            "• <code>zuck</code>"
+        )
+        await safe_edit_or_send(
+            update,
+            context,
+            text,
+            InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton("🔙 Tool tiện ích", callback_data="utils_menu"),
+                    InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
+                ]
+            ]),
+        )
 
     elif data == "random_avatar" or data.startswith("random_avatar|"):
         mode = data.split("|", 1)[1] if "|" in data else "face"
@@ -4551,6 +4655,42 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get("awaiting_get_uid"):
+        msg = update.effective_message
+        raw_lines = [ln.strip() for ln in (msg.text or "").splitlines() if ln.strip()][:10]
+        if not raw_lines:
+            await msg.reply_text(
+                "❌ Vui lòng gửi ít nhất 1 link hoặc username Facebook!",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Tool tiện ích", callback_data="utils_menu")]]),
+            )
+            return
+        context.user_data.pop("awaiting_get_uid", None)
+        wait_msg = await msg.reply_text(f"⏳ Đang lấy UID cho <b>{len(raw_lines)}</b> link...", parse_mode="HTML")
+        out_lines = [f"🆔 <b>KẾT QUẢ GET UID ({len(raw_lines)} link)</b>\n"]
+        for ln in raw_lines:
+            uid, note = await resolve_fb_uid(ln)
+            short = (ln[:38] + "…") if len(ln) > 38 else ln
+            if uid:
+                out_lines.append(f"✅ <code>{uid}</code> — <i>{html.escape(short)}</i>")
+            else:
+                out_lines.append(f"❌ <i>{html.escape(short)}</i>\n   └ {html.escape(note)}")
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🆔 Lấy thêm UID", callback_data="get_uid"),
+                InlineKeyboardButton("🟢 Check Live FB", callback_data="check_live"),
+            ],
+            [
+                InlineKeyboardButton("🔙 Tool tiện ích", callback_data="utils_menu"),
+                InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
+            ],
+        ])
+        out_txt = "\n".join(out_lines)
+        try:
+            await wait_msg.edit_text(out_txt, parse_mode="HTML", reply_markup=kb)
+        except Exception:
+            await msg.reply_text(out_txt, parse_mode="HTML", reply_markup=kb)
+        return
+
     if context.user_data.get("awaiting_mail_read"):
         msg = update.effective_message
         creds = parse_mail_credentials(msg.text or "")
@@ -5055,6 +5195,40 @@ async def handle_guide_video(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
 
 
+async def cmd_get_uid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = " ".join(context.args).strip()
+    if not raw:
+        context.user_data["awaiting_get_uid"] = True
+        await update.message.reply_text(
+            "🆔 <b>GET UID FACEBOOK</b>\n\n"
+            "Gửi link profile, link page hoặc username Facebook:\n"
+            "<code>/getuid https://www.facebook.com/zuck</code>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Tool tiện ích", callback_data="utils_menu")]]),
+        )
+        return
+    wait_msg = await update.message.reply_text("⏳ Đang lấy UID Facebook...")
+    uid, note = await resolve_fb_uid(raw)
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🆔 Lấy thêm UID", callback_data="get_uid"),
+            InlineKeyboardButton("🟢 Check Live FB", callback_data="check_live"),
+        ],
+        [
+            InlineKeyboardButton("🔙 Tool tiện ích", callback_data="utils_menu"),
+            InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
+        ],
+    ])
+    if uid:
+        out_txt = f"✅ <b>UID:</b> <code>{uid}</code>\n<i>({html.escape(note)})</i>"
+    else:
+        out_txt = f"❌ Không lấy được UID cho <code>{html.escape(raw[:60])}</code>\n<i>{html.escape(note)}</i>"
+    try:
+        await wait_msg.edit_text(out_txt, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        await update.message.reply_text(out_txt, parse_mode="HTML", reply_markup=kb)
+
+
 async def cmd_read_mail(update: Update, context: ContextTypes.DEFAULT_TYPE):
     raw = " ".join(context.args).strip()
     if not raw:
@@ -5420,6 +5594,7 @@ async def main():
     app.add_handler(CommandHandler("xoavideo", admin_delete_video_cmd))
     app.add_handler(CommandHandler("2fa", cmd_get_2fa))
     app.add_handler(CommandHandler("docmail", cmd_read_mail))
+    app.add_handler(CommandHandler("getuid", cmd_get_uid))
     app.add_handler(CommandHandler("thongke", admin_stats_cmd))
     app.add_handler(CommandHandler("checklive", cmd_check_live))
     app.add_handler(CommandHandler("checkkho", admin_check_stock_live_cmd))
