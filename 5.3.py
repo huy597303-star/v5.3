@@ -58,11 +58,14 @@ DB_PATH = os.getenv(
     "/data/bot_store.db" if os.path.isdir("/data") else "bot_store.db",
 )
 DEFAULT_PRICE = 7000
-REG_FB_PRICE = 1800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
+REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
 REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
 AUTO_CHECK_INTERVAL_SEC = 30 * 60  # Tự động kiểm tra live/die kho FB mỗi 30 phút
 LOW_STOCK_THRESHOLD = 2  # Ngưỡng cảnh báo sắp hết hàng cho Admin
 WARRANTY_HOURS = 10  # Thời hạn bảo hành đơn hàng (giờ)
+DAILY_SOLD_REPORT_HOUR = 21  # Giờ gửi tổng hợp UID đã bán (giờ VN)
+DAILY_SOLD_REPORT_MINUTE = 30  # Phút gửi tổng hợp UID đã bán (21:30 VN)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()  # Đặt trong Railway Variables để bật AI Hỗ trợ
 WELCOME_VOUCHER_CODE = "WELCOME10"  # Mã giảm giá tự tặng khách /start lần đầu (đặt "" để tắt)
 WELCOME_VOUCHER_PERCENT = 10  # Giảm 10% cho đơn đầu
 WELCOME_VOUCHER_MIN_ORDER = 5000  # Đơn tối thiểu 5.000đ
@@ -1234,6 +1237,156 @@ def build_feedback_view(limit: int = 6) -> tuple:
     return text, kb
 
 
+def extract_sold_identifier(account_info: str) -> str:
+    """Chỉ lấy UID hoặc tên tài khoản (trường đầu tiên trước dấu |), không kèm mật khẩu/2FA."""
+    cleaned = clean_account_info(account_info or "")
+    first = cleaned.split("|", 1)[0].strip() if "|" in cleaned else cleaned.strip()
+    uid = extract_fb_uid(first)
+    return uid if uid else first
+
+
+def get_today_sold_identifiers_vn() -> tuple:
+    """Lấy danh sách UID/tài khoản đã bán trong ngày hiện tại theo giờ Việt Nam (UTC+7)."""
+    now_vn = datetime.now(_VN_TZ)
+    start_vn = now_vn.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_utc_str = start_vn.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT account_info FROM orders WHERE created_at >= ? ORDER BY id ASC",
+            (start_utc_str,),
+        ).fetchall()
+    items = [extract_sold_identifier(r["account_info"]) for r in rows]
+    items = [x for x in items if x]
+    return now_vn.strftime("%d/%m/%Y"), items
+
+
+async def send_daily_sold_uids(bot, recipients: list):
+    """Gửi danh sách chỉ gồm UID / tài khoản đã bán trong ngày cho Admin."""
+    date_str, items = get_today_sold_identifiers_vn()
+    if not items:
+        return 0
+    body = "\n".join(items)
+    if len(body) <= 3500:
+        msg_txt = f"<b>{date_str} ({len(items)})</b>\n<code>{html.escape(body)}</code>"
+        for aid in recipients:
+            try:
+                await bot.send_message(chat_id=aid, text=msg_txt, parse_mode="HTML")
+            except Exception as e:
+                logger.warning(f"Lỗi gửi báo cáo 21:30 cho admin {aid}: {e}")
+    else:
+        for aid in recipients:
+            try:
+                fobj = io.BytesIO(body.encode("utf-8"))
+                fobj.name = f"daban_{date_str.replace('/', '-')}.txt"
+                await bot.send_document(
+                    chat_id=aid,
+                    document=fobj,
+                    caption=f"<b>{date_str} ({len(items)})</b>",
+                    parse_mode="HTML",
+                )
+            except Exception as e:
+                logger.warning(f"Lỗi gửi file báo cáo 21:30 cho admin {aid}: {e}")
+    return len(items)
+
+
+async def daily_sold_report_loop(bot):
+    """Vòng lặp nền: gửi danh sách UID/tài khoản đã bán đúng 21:30 giờ Việt Nam mỗi ngày."""
+    while True:
+        try:
+            now_vn = datetime.now(_VN_TZ)
+            target = now_vn.replace(
+                hour=DAILY_SOLD_REPORT_HOUR,
+                minute=DAILY_SOLD_REPORT_MINUTE,
+                second=0,
+                microsecond=0,
+            )
+            if target <= now_vn:
+                target += timedelta(days=1)
+            wait_sec = max(5, (target - now_vn).total_seconds())
+            logger.info(f"Lên lịch gửi UID đã bán lúc {target.strftime('%H:%M %d/%m/%Y')} (VN), chờ {int(wait_sec)}s.")
+            await asyncio.sleep(wait_sec)
+            sent_n = await send_daily_sold_uids(bot, ADMIN_IDS)
+            logger.info(f"Báo cáo 21:30 hoàn tất: {sent_n} UID/tài khoản.")
+            await asyncio.sleep(65)  # Tránh gửi lặp trong cùng 1 phút
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.warning(f"Lỗi vòng lặp daily_sold_report_loop: {e}")
+            await asyncio.sleep(60)
+
+
+async def ask_gemini_support(user_question: str) -> str:
+    """Trợ lý AI hỗ trợ khách hàng (dùng Gemini REST API qua aiohttp, tự kèm kho & chính sách shop)."""
+    stock_items = get_grouped_stock()
+    stock_summary = (
+        "\n".join(
+            f"- {p}: {fmt_vnd(get_product_price(p))}, còn {q}"
+            for p, q in stock_items[:15]
+        )
+        if stock_items
+        else "Hiện đang tạm hết hàng."
+    )
+    api_key = os.getenv("GEMINI_API_KEY", "").strip() or GEMINI_API_KEY
+    if not api_key:
+        q_low = (user_question or "").lower()
+        if any(k in q_low for k in ("nạp", "nap", "qr", "sepay", "bank", "chuyển khoản")):
+            return (
+                "💵 <b>Hướng dẫn nạp tiền:</b>\n"
+                "Bấm <b>Nạp tiền</b> → quét QR TPBank (hoặc copy STK <code>83862042009</code>) "
+                "và ghi đúng nội dung <code>NAP[ID]</code>. Tiền tự cộng sau 5–30 giây."
+            )
+        if any(k in q_low for k in ("bảo hành", "bao hanh", "lỗi", "loi", "die")):
+            return (
+                "🛡 <b>Bảo hành 10 giờ:</b>\n"
+                "Vào <b>Lịch sử</b> → bấm <b>Báo lỗi #ID</b> để gửi yêu cầu, hoặc liên hệ "
+                f"Admin <b>{SUPPORT_ADMIN}</b> (Zalo: <code>{SUPPORT_ZALO}</code>)."
+            )
+        if any(k in q_low for k in ("2fa", "mail", "otp", "uid", "avatar")):
+            return (
+                "🛠 Bạn mở mục <b>Tool tiện ích</b> ở trang chủ để dùng miễn phí: "
+                "Lấy mã 2FA, Check Live FB, Đọc Mail OAuth2, Random Avatar và Get UID FB nhé!"
+            )
+        return (
+            f"🤖 <i>Chế độ AI chưa được bật khoá <code>GEMINI_API_KEY</code> trên Railway.</i>\n\n"
+            f"Nếu cần hỗ trợ trực tiếp, bạn nhắn Admin <b>{SUPPORT_ADMIN}</b> (Zalo: <code>{SUPPORT_ZALO}</code>) nhé!"
+        )
+
+    sys_prompt = (
+        "Bạn là trợ lý hỗ trợ khách hàng thân thiện, ngắn gọn (tối đa 4-6 dòng) của shop Telegram bán tài khoản tự động. "
+        "Chỉ trả lời tiếng Việt, lịch sự, rõ ràng, không bịa thông tin.\n"
+        f"Thông tin shop:\n"
+        f"- Nạp tiền tự động 24/7 qua TPBank / SePay (nội dung bắt buộc NAP+ID user, cộng sau 5-30 giây).\n"
+        f"- Bảo hành: {WARRANTY_HOURS} giờ kể từ lúc mua nếu sai pass/lỗi ngay khi nhận.\n"
+        f"- Dịch vụ thuê: Reg FB thuê (gửi API autosms.site + số lượng >= 5), Clone kẹp Page (2-10 page, từ 4.5k-12k/acc, bao up avatar+bìa, >= 5 acc), Thuê Tool Reg FB (250k/tháng).\n"
+        f"- Tool tiện ích miễn phí trong bot: Lấy mã 2FA, Check Live FB, Đọc Mail Hotmail OAuth2 (giờ VN), Random Avatar, Get UID FB.\n"
+        f"- Liên hệ Admin: {SUPPORT_ADMIN} | Zalo: {SUPPORT_ZALO}.\n"
+        f"- Kho hàng hiện tại:\n{stock_summary}"
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    payload = {
+        "system_instruction": {"parts": [{"text": sys_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": user_question[:800]}]}],
+        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 450},
+    }
+    timeout = aiohttp.ClientTimeout(total=18)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(url, json=payload) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    cands = data.get("candidates") or []
+                    if cands:
+                        parts = (cands[0].get("content") or {}).get("parts") or []
+                        ans = "".join(p.get("text", "") for p in parts).strip()
+                        if ans:
+                            return html.escape(ans)
+                else:
+                    logger.warning(f"Gemini API HTTP {resp.status}")
+    except Exception as e:
+        logger.warning(f"Lỗi gọi Gemini AI hỗ trợ: {e}")
+    return f"⚠️ AI đang bận, bạn vui lòng thử lại hoặc nhắn Admin <b>{SUPPORT_ADMIN}</b> nhé!"
+
+
 async def auto_check_live_loop(bot):
     """Vòng lặp nền: tự động kiểm tra live/die kho FB mỗi 30 phút và báo Admin nếu có acc DIE."""
     await asyncio.sleep(60)  # Chờ bot khởi động ổn định 1 phút rồi mới chạy lần đầu
@@ -1597,15 +1750,13 @@ def home_text(user_name: str, user_id: int) -> str:
     stats = get_user_stats(user_id)
     safe_name = html.escape(user_name or "Quý khách")
     return (
-        f"🛍 <b>CỬA HÀNG TỰ ĐỘNG V5.3.12</b>\n"
-        f"Xin chào, <b>{safe_name}</b>!\n\n"
+        f"🛍 <b>CỬA HÀNG TỰ ĐỘNG V5.3.12</b> • 🟢 <i>24/7</i>\n"
+        f"👋 Chào <b>{safe_name}</b>!\n"
         f"<blockquote>"
-        f"🆔 ID tài khoản: <code>{user_id}</code>\n"
-        f"💰 Số dư hiện tại: <b>{fmt_vnd(stats['balance'])}</b>\n"
-        f"🧾 Đơn hàng đã mua: <b>{stats['orders']}</b>"
-        f"</blockquote>\n\n"
-        f"⚡ <i>Giao dịch tự động 24/7 — Nhận tài khoản ngay lập tức.</i>\n"
-        f"Vui lòng chọn chức năng bên dưới:"
+        f"🆔 ID: <code>{user_id}</code>\n"
+        f"👛 Số dư: <b>{fmt_vnd(stats['balance'])}</b> • 🧾 Đã mua: <b>{stats['orders']} đơn</b>"
+        f"</blockquote>\n"
+        f"⚡ <i>Giao tự động • Bảo hành {WARRANTY_HOURS}h • Có AI hỗ trợ</i>"
     )
 
 
@@ -1943,6 +2094,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "random_avatar",
         "get_uid",
         "feedback_menu",
+        "ai_support",
         "rent_tool",
         "read_mail",
         "guide",
@@ -1966,6 +2118,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("awaiting_get_uid", None)
         context.user_data.pop("awaiting_fb_comment", None)
         context.user_data.pop("awaiting_cp_pages", None)
+        context.user_data.pop("awaiting_reg_api", None)
+        context.user_data.pop("reg_api_key", None)
+        context.user_data.pop("awaiting_ai_question", None)
         context.user_data.pop("pending_fb_rating", None)
         ensure_user(user_id, user.full_name)
         await safe_edit_or_send(
@@ -2424,32 +2579,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "SELECT COUNT(*) AS c FROM accounts WHERE LOWER(TRIM(product_name)) = LOWER(TRIM(?)) AND status = 'AVAILABLE'",
                 (product_name,),
             ).fetchone()["c"]
-        admin_voucher = (
-            f" (mã <code>{html.escape(v_row['code'])}</code> -{fmt_vnd(discount)})"
-            if v_row
-            else ""
-        )
-        preview_info = safe_info if len(safe_info) <= 2500 else f"{safe_info[:2500]}\n... (còn nữa, xem /daban)"
-        admin_sale_msg = (
-            f"🛍 <b>ĐƠN HÀNG MỚI {order_label}</b>\n\n"
-            f"<blockquote>"
-            f"👤 <b>Khách:</b> {html.escape(user.full_name or 'Người dùng')} (<code>{user_id}</code>)\n"
-            f"📌 <b>Sản phẩm:</b> {safe_name} (<b>x{buy_qty}</b>)\n"
-            f"💰 <b>Giá bán:</b> {fmt_vnd(final_price)}{admin_voucher}\n"
-            f"📦 <b>Còn lại trong kho:</b> <b>{left_qty}</b>"
-            f"</blockquote>\n\n"
-            f"🗑 <b>Acc đã bán (nhớ xoá khỏi GitHub/danhsach.txt):</b>\n"
-            f"<pre>{preview_info}</pre>"
-        )
-        for admin_id in ADMIN_IDS:
-            try:
-                await context.bot.send_message(
-                    chat_id=admin_id,
-                    text=admin_sale_msg,
-                    parse_mode="HTML",
-                )
-            except Exception as e:
-                logger.warning(f"Không gửi được thông báo đơn #{order_id} cho admin {admin_id}: {e}")
+        # Đã tắt thông báo từng đơn bán — tự tổng hợp gửi UID/tài khoản lúc 21:30 hằng ngày
 
         if left_qty == 0:
             alert_txt = (
@@ -2617,21 +2747,43 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
 
     elif data == "support":
+        context.user_data.pop("awaiting_ai_question", None)
         text = (
-            f"💬 <b>HỖ TRỢ KHÁCH HÀNG</b>\n\n"
-            f"Nếu cần hỗ trợ về đơn hàng hoặc nạp tiền, vui lòng liên hệ:\n\n"
+            f"💬 <b>TRUNG TÂM HỖ TRỢ</b>\n"
             f"<blockquote>"
             f"👨‍💻 <b>Admin:</b> {html.escape(SUPPORT_ADMIN)}\n"
             f"📱 <b>Zalo:</b> <code>{SUPPORT_ZALO}</code>\n"
-            f"👥 <b>Nhóm thông báo:</b> {SUPPORT_GROUP}"
-            f"</blockquote>\n\n"
+            f"🤖 <b>Trợ lý AI:</b> Trả lời nhanh 24/7"
+            f"</blockquote>\n"
             f"<blockquote>🛡 {html.escape(WARRANTY_POLICY)}</blockquote>"
         )
         keyboard = [
-            [InlineKeyboardButton("👥 Tham gia nhóm", url=SUPPORT_GROUP)],
-            [InlineKeyboardButton("🔙 Trang chủ", callback_data="home")],
+            [InlineKeyboardButton("🤖 Hỏi AI hỗ trợ ngay", callback_data="ai_support")],
+            [
+                InlineKeyboardButton("👥 Nhóm thông báo", url=SUPPORT_GROUP),
+                InlineKeyboardButton("🔙 Trang chủ", callback_data="home"),
+            ],
         ]
         await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
+
+    elif data == "ai_support":
+        context.user_data["awaiting_ai_question"] = True
+        text = (
+            "🤖 <b>TRỢ LÝ AI HỖ TRỢ 24/7</b>\n\n"
+            "Gửi câu hỏi của bạn ngay tại đây (vd: <i>cách nạp tiền, giá acc FB/TikTok, bảo hành, cách đọc mail...</i>)\n"
+            "<i>Gõ <code>/ai câu hỏi</code> cũng dùng được mọi lúc!</i>"
+        )
+        await safe_edit_or_send(
+            update,
+            context,
+            text,
+            InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton("💬 Hỗ trợ Admin", callback_data="support"),
+                    InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
+                ]
+            ]),
+        )
 
     elif data == "guide":
         videos = get_guide_videos()
@@ -3527,6 +3679,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "services_menu":
         context.user_data["awaiting_reg_qty"] = False
+        context.user_data.pop("awaiting_reg_api", None)
+        context.user_data.pop("reg_api_key", None)
         context.user_data.pop("awaiting_cp_pages", None)
         balance = get_user_balance(user_id)
         min_total = REG_FB_MIN_QTY * REG_FB_PRICE
@@ -4004,19 +4158,17 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data == "reg_fb":
-        context.user_data["awaiting_reg_qty"] = True
-        balance = get_user_balance(user_id)
-        min_total = REG_FB_MIN_QTY * REG_FB_PRICE
+        context.user_data["awaiting_reg_api"] = True
+        context.user_data["awaiting_reg_qty"] = False
+        context.user_data.pop("reg_api_key", None)
         text = (
             f"🧑‍💻 <b>DỊCH VỤ REG ACC FACEBOOK THUÊ</b>\n\n"
             f"<blockquote>"
             f"🏷 <b>Đơn giá:</b> <b>{fmt_vnd(REG_FB_PRICE)}</b> / acc\n"
-            f"📦 <b>Số lượng tối thiểu:</b> <b>{REG_FB_MIN_QTY} acc</b> ({fmt_vnd(min_total)})\n"
-            f"💰 <b>Số dư hiện tại:</b> <b>{fmt_vnd(balance)}</b>"
+            f"📦 <b>Số lượng tối thiểu:</b> <b>{REG_FB_MIN_QTY} acc</b>\n"
+            f"⏳ <b>Thời gian chờ:</b> 24–48 tiếng kể từ khi tạo đơn"
             f"</blockquote>\n\n"
-            f"Bạn vui lòng nhập số lượng >= 5, dưới 5 bot không hỗ trợ đi đơn cho bạn.\n\n"
-            f"thời gian chờ có thể kéo dài từ 24-48 tiếng kể từ khi tạo đơn thành công, do số lượng đơn nhiều thời gian chờ có thể hơi lâu, nếu có vượt quá thời gian quy định thì hãy liên hệ admin ở phần hỗ trợ của bot \n\n"
-            f"KÍNH CHÚC QUÝ KHÁCH MỘT NGÀY TỐT LÀNH VÀ HẠNH PHÚC. TRÂN TRỌNG CẢM ƠN!🥰🥰❤️❤️\n\n"
+            f"<b>Bước 1/2:</b> Vui lòng gửi <b>API key của <code>autosms.site</code></b> của bạn:"
         )
         await safe_edit_or_send(
             update,
@@ -4034,6 +4186,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "reg_cancel_input":
         context.user_data["awaiting_reg_qty"] = False
+        context.user_data.pop("awaiting_reg_api", None)
+        context.user_data.pop("reg_api_key", None)
         await safe_edit_or_send(
             update, context, home_text(user.first_name, user_id), home_keyboard(user_id)
         )
@@ -5325,6 +5479,47 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get("awaiting_ai_question"):
+        msg = update.effective_message
+        q_txt = (msg.text or "").strip()
+        if not q_txt:
+            return
+        wait_msg = await msg.reply_text("🤖 <i>Đang suy nghĩ...</i>", parse_mode="HTML")
+        ans = await ask_gemini_support(q_txt)
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("💬 Nhắn Admin", callback_data="support"),
+                InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
+            ]
+        ])
+        out = f"🤖 <b>Trợ lý AI:</b>\n\n{ans}\n\n<i>Bạn có thể gửi tiếp câu hỏi khác hoặc bấm Trang chủ để thoát.</i>"
+        try:
+            await wait_msg.edit_text(out, parse_mode="HTML", reply_markup=kb)
+        except Exception:
+            await msg.reply_text(out, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if context.user_data.get("awaiting_reg_api"):
+        msg = update.effective_message
+        api_key = (msg.text or "").strip()
+        if not api_key or len(api_key) < 4:
+            await msg.reply_text(
+                "❌ API key <code>autosms.site</code> không hợp lệ! Vui lòng gửi lại.",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Huỷ", callback_data="reg_cancel_input")]]),
+            )
+            return
+        context.user_data["reg_api_key"] = api_key
+        context.user_data.pop("awaiting_reg_api", None)
+        context.user_data["awaiting_reg_qty"] = True
+        await msg.reply_text(
+            f"✅ Đã nhận API <code>autosms.site</code>!\n\n"
+            f"<b>Bước 2/2:</b> Vui lòng nhập <b>số lượng</b> bạn muốn reg (tối thiểu <b>{REG_FB_MIN_QTY} acc</b>):",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Huỷ", callback_data="reg_cancel_input")]]),
+        )
+        return
+
     if context.user_data.get("awaiting_cp_pages"):
         msg = update.effective_message
         user_id = update.effective_user.id
@@ -5715,6 +5910,39 @@ async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     context.user_data["awaiting_reg_qty"] = False
+    api_key = context.user_data.pop("reg_api_key", None)
+    if api_key:
+        u_name = html.escape(user.full_name or user.first_name or "Khách")
+        admin_form = (
+            f"🧑‍💻 <b>ĐƠN REG FB THUÊ MỚI</b>\n\n"
+            f"<blockquote>"
+            f"👤 <b>Tên user:</b> {u_name}\n"
+            f"🆔 <b>ID:</b> <code>{user.id}</code>\n"
+            f"🔑 <b>API autosms.site:</b> <code>{html.escape(api_key)}</code>\n"
+            f"🔢 <b>Số lượng:</b> <b>{qty}</b>"
+            f"</blockquote>"
+        )
+        for admin_id in ADMIN_IDS:
+            try:
+                await context.bot.send_message(chat_id=admin_id, text=admin_form, parse_mode="HTML")
+            except Exception as e:
+                logger.warning(f"Lỗi gửi đơn reg FB thuê cho admin {admin_id}: {e}")
+        await msg.reply_text(
+            f"✅ <b>ĐÃ GỬI YÊU CẦU REG FB THUÊ!</b>\n\n"
+            f"<blockquote>"
+            f"👤 <b>Tên:</b> {u_name}\n"
+            f"🆔 <b>ID:</b> <code>{user.id}</code>\n"
+            f"🔑 <b>API autosms.site:</b> <code>{html.escape(api_key)}</code>\n"
+            f"🔢 <b>Số lượng:</b> <b>{qty}</b>"
+            f"</blockquote>\n\n"
+            f"<i>Admin {SUPPORT_ADMIN} đã nhận thông tin và sẽ liên hệ / trả đơn cho bạn sớm nhất.</i>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔙 Thuê dịch vụ", callback_data="services_menu")],
+                [InlineKeyboardButton("🏠 Trang chủ", callback_data="home")],
+            ]),
+        )
+        return
     total_price = qty * REG_FB_PRICE
     balance = get_user_balance(user.id)
 
@@ -6009,6 +6237,33 @@ async def handle_guide_video(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"<i>Dùng <code>/xoavideo STT</code> nếu muốn xoá bớt.</i>",
         parse_mode="HTML",
     )
+
+
+async def cmd_ai_support(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q_txt = " ".join(context.args).strip()
+    if not q_txt:
+        context.user_data["awaiting_ai_question"] = True
+        await update.message.reply_text(
+            "🤖 <b>TRỢ LÝ AI HỖ TRỢ 24/7</b>\nGửi câu hỏi của bạn hoặc dùng <code>/ai câu hỏi</code>:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Trang chủ", callback_data="home")]]),
+        )
+        return
+    wait_msg = await update.message.reply_text("🤖 <i>Đang suy nghĩ...</i>", parse_mode="HTML")
+    ans = await ask_gemini_support(q_txt)
+    try:
+        await wait_msg.edit_text(f"🤖 <b>Trợ lý AI:</b>\n\n{ans}", parse_mode="HTML")
+    except Exception:
+        await update.message.reply_text(f"🤖 <b>Trợ lý AI:</b>\n\n{ans}", parse_mode="HTML")
+
+
+async def admin_report_2130_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Chỉ Admin: gửi ngay danh sách UID/tài khoản đã bán hôm nay (giống bản 21:30)."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    cnt = await send_daily_sold_uids(context.bot, [update.effective_user.id])
+    if cnt == 0:
+        await update.message.reply_text("ℹ️ Hôm nay chưa có acc nào được bán.")
 
 
 async def admin_delete_feedback_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6434,6 +6689,8 @@ async def main():
     app.add_handler(CommandHandler("getuid", cmd_get_uid))
     app.add_handler(CommandHandler("xoafb", admin_delete_feedback_cmd))
     app.add_handler(CommandHandler("chanbot", admin_view_blocked_cmd))
+    app.add_handler(CommandHandler("ai", cmd_ai_support))
+    app.add_handler(CommandHandler("baocao2130", admin_report_2130_cmd))
     app.add_handler(CommandHandler("thongke", admin_stats_cmd))
     app.add_handler(CommandHandler("checklive", cmd_check_live))
     app.add_handler(CommandHandler("checkkho", admin_check_stock_live_cmd))
@@ -6467,10 +6724,12 @@ async def main():
     await site.start()
 
     check_task = asyncio.create_task(auto_check_live_loop(app.bot))
+    report_task = asyncio.create_task(daily_sold_report_loop(app.bot))
     try:
         await asyncio.Event().wait()
     finally:
         check_task.cancel()
+        report_task.cancel()
         try:
             await check_task
         except asyncio.CancelledError:
