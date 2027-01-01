@@ -2634,21 +2634,40 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(keyboard))
 
     elif data == "guide":
-        vid_id = get_setting("guide_video_file_id")
-        vid_caption = get_setting("guide_video_caption")
-        kb = InlineKeyboardMarkup(
+        videos = get_guide_videos()
+        kb_home = InlineKeyboardMarkup(
             [[InlineKeyboardButton("🔙 Trang chủ", callback_data="home")]]
         )
-        if not vid_id:
+        if not videos:
             await safe_edit_or_send(
                 update,
                 context,
                 "📖 <b>HƯỚNG DẪN ĐĂNG NHẬP</b>\n\n"
                 "<i>Admin đang cập nhật video hướng dẫn. Vui lòng quay lại sau!</i>",
-                kb,
+                kb_home,
             )
             return
 
+        if len(videos) > 1:
+            lines = [f"📖 <b>DANH SÁCH VIDEO HƯỚNG DẪN ({len(videos)} video)</b>\n"]
+            rows = []
+            for idx, v in enumerate(videos, start=1):
+                cap = (v.get("caption") or "").strip()
+                title = (cap[:40] + "…") if len(cap) > 40 else (cap or f"Video hướng dẫn #{idx}")
+                lines.append(f"• <b>{idx}.</b> {html.escape(title)}")
+                rows.append([InlineKeyboardButton(f"▶️ {idx}. {title[:32]}", callback_data=f"guide_watch|{idx - 1}")])
+            rows.append([InlineKeyboardButton("🎬 Xem tất cả video", callback_data="guide_watch_all")])
+            rows.append([InlineKeyboardButton("🔙 Trang chủ", callback_data="home")])
+            await safe_edit_or_send(
+                update,
+                context,
+                "\n".join(lines) + "\n\n<i>Chọn video bên dưới để xem:</i>",
+                InlineKeyboardMarkup(rows),
+            )
+            return
+
+        vid_id = videos[0]["file_id"]
+        vid_caption = (videos[0].get("caption") or "").strip()
         caption_text = (
             f"📖 <b>HƯỚNG DẪN ĐĂNG NHẬP</b>\n\n{html.escape(vid_caption)}"
             if vid_caption
@@ -2660,7 +2679,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 video=vid_id,
                 caption=caption_text,
                 parse_mode="HTML",
-                reply_markup=kb,
+                reply_markup=kb_home,
             )
             if query.message:
                 try:
@@ -3193,6 +3212,79 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception:
             pass
+
+    elif data.startswith("guide_watch|"):
+        videos = get_guide_videos()
+        try:
+            idx = int(data.split("|", 1)[1])
+        except ValueError:
+            return
+        if idx < 0 or idx >= len(videos):
+            await safe_edit_or_send(
+                update,
+                context,
+                "❌ Video không tồn tại hoặc đã bị xoá.",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Danh sách video", callback_data="guide")]]),
+            )
+            return
+        v = videos[idx]
+        cap = (v.get("caption") or "").strip()
+        cap_txt = f"📖 <b>VIDEO {idx + 1}/{len(videos)}</b>\n\n{html.escape(cap)}" if cap else f"📖 <b>VIDEO HƯỚNG DẪN #{idx + 1}</b>"
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🔙 Danh sách video", callback_data="guide"),
+                InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
+            ]
+        ])
+        try:
+            await context.bot.send_video(
+                chat_id=user_id,
+                video=v["file_id"],
+                caption=cap_txt,
+                parse_mode="HTML",
+                reply_markup=kb,
+            )
+            if query.message:
+                try:
+                    await query.message.delete()
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.error(f"Lỗi gửi video hướng dẫn #{idx + 1}: {e}")
+            await safe_edit_or_send(update, context, "❌ Không phát được video này.", kb)
+
+    elif data == "guide_watch_all":
+        videos = get_guide_videos()
+        if not videos:
+            return
+        for idx, v in enumerate(videos, start=1):
+            cap = (v.get("caption") or "").strip()
+            cap_txt = f"📖 <b>VIDEO {idx}/{len(videos)}</b>\n\n{html.escape(cap)}" if cap else f"📖 <b>VIDEO HƯỚNG DẪN #{idx}</b>"
+            kb = (
+                InlineKeyboardMarkup([
+                    [
+                        InlineKeyboardButton("🔙 Danh sách video", callback_data="guide"),
+                        InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
+                    ]
+                ])
+                if idx == len(videos)
+                else None
+            )
+            try:
+                await context.bot.send_video(
+                    chat_id=user_id,
+                    video=v["file_id"],
+                    caption=cap_txt,
+                    parse_mode="HTML",
+                    reply_markup=kb,
+                )
+            except Exception as e:
+                logger.error(f"Lỗi gửi video #{idx}: {e}")
+        if query.message:
+            try:
+                await query.message.delete()
+            except Exception:
+                pass
 
     elif data == "feedback_menu":
         context.user_data.pop("awaiting_fb_comment", None)
@@ -5140,12 +5232,12 @@ async def handle_txt_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
         mime = (doc.mime_type or "").lower()
         if mime.startswith("video/") or fname.endswith((".mp4", ".mov", ".mkv", ".avi", ".webm")):
             caption = (msg.caption or "").strip()
-            set_setting("guide_video_file_id", doc.file_id)
-            set_setting("guide_video_caption", caption)
+            total_v = add_guide_video(doc.file_id, caption)
             context.user_data.pop("awaiting_guide_video", None)
             await msg.reply_text(
-                f"✅ <b>Đã lưu video hướng dẫn đăng nhập!</b> (<code>{html.escape(doc.file_name or 'video')}</code>)\n"
-                f"Khách bấm nút <b>📖 Hướng dẫn</b> ở menu chính sẽ xem được ngay.",
+                f"✅ <b>Đã thêm video hướng dẫn #{total_v}!</b> (<code>{html.escape(doc.file_name or 'video')}</code>)\n"
+                f"Tổng hiện có: <b>{total_v} video</b> (không ghi đè video cũ).\n"
+                f"<i>Dùng <code>/xoavideo STT</code> nếu muốn xoá bớt.</i>",
                 parse_mode="HTML",
             )
             return
@@ -5753,15 +5845,50 @@ async def admin_delete_voucher(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.message.reply_text(f"🗑 Đã xoá mã giảm giá <code>{html.escape(code)}</code>.", parse_mode="HTML")
 
 
+def get_guide_videos() -> list:
+    """Lấy danh sách video hướng dẫn (tự động chuyển đổi video đơn cũ nếu có)."""
+    raw = get_setting("guide_videos")
+    if raw:
+        try:
+            items = json.loads(raw)
+            if isinstance(items, list):
+                return [x for x in items if isinstance(x, dict) and x.get("file_id")]
+        except Exception:
+            pass
+    # Tương thích ngược: giữ nguyên video đơn cũ từng lưu bằng guide_video_file_id
+    old_id = get_setting("guide_video_file_id")
+    if old_id:
+        old_cap = get_setting("guide_video_caption") or ""
+        migrated = [{"file_id": old_id, "caption": old_cap}]
+        set_setting("guide_videos", json.dumps(migrated, ensure_ascii=False))
+        return migrated
+    return []
+
+
+def add_guide_video(file_id: str, caption: str = "") -> int:
+    videos = get_guide_videos()
+    videos.append({"file_id": file_id, "caption": (caption or "").strip()})
+    set_setting("guide_videos", json.dumps(videos, ensure_ascii=False))
+    return len(videos)
+
+
+def save_guide_videos(videos: list):
+    set_setting("guide_videos", json.dumps(videos, ensure_ascii=False))
+    if not videos:
+        delete_setting("guide_video_file_id")
+        delete_setting("guide_video_caption")
+
+
 async def admin_set_video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Bật chế độ nhận video hướng dẫn đăng nhập từ Admin: /setvideo"""
+    """Thêm video hướng dẫn mới (giữ nguyên video cũ): /setvideo hoặc /themvideo"""
     if update.effective_user.id not in ADMIN_IDS:
         return
+    cur_count = len(get_guide_videos())
     context.user_data["awaiting_guide_video"] = True
     await update.message.reply_text(
-        "🎬 <b>CẬP NHẬT VIDEO HƯỚNG DẪN ĐĂNG NHẬP</b>\n\n"
-        "<i>Hãy gửi file <b>video</b> (MP4/MOV) vào đây (có thể kèm ghi chú hướng dẫn ở phần caption).\n"
-        "Bot sẽ lưu lại và phát cho khách khi họ bấm mục <b>📖 Hướng dẫn</b>.</i>",
+        f"🎬 <b>THÊM VIDEO HƯỚNG DẪN MỚI</b> (hiện có <b>{cur_count}</b> video)\n\n"
+        f"<i>Hãy gửi file <b>video</b> (MP4/MOV) vào đây (nên ghi tiêu đề ở phần caption để khách dễ chọn).\n"
+        f"Bot sẽ <b>thêm mới</b> và giữ nguyên các video cũ.</i>",
         parse_mode="HTML",
     )
 
@@ -5769,14 +5896,42 @@ async def admin_set_video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def admin_delete_video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
         return
+    videos = get_guide_videos()
+    if not videos:
+        await update.message.reply_text("ℹ️ Hiện chưa có video hướng dẫn nào.")
+        return
+    if not context.args:
+        lines = ["🗑 <b>CHỌN VIDEO MUỐN XOÁ:</b>\n"]
+        for idx, v in enumerate(videos, start=1):
+            cap = (v.get("caption") or "").strip() or f"Video hướng dẫn #{idx}"
+            lines.append(f"• <b>{idx}.</b> {html.escape(cap[:50])}")
+        lines.append("\nDùng <code>/xoavideo STT</code> (vd: <code>/xoavideo 2</code>) hoặc <code>/xoavideo all</code> để xoá hết.")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+        return
+    arg = context.args[0].strip().lower()
+    if arg == "all":
+        save_guide_videos([])
+        context.user_data.pop("awaiting_guide_video", None)
+        await update.message.reply_text("🗑 Đã xoá <b>toàn bộ</b> video hướng dẫn.", parse_mode="HTML")
+        return
+    if not arg.isdigit() or not (1 <= int(arg) <= len(videos)):
+        await update.message.reply_text(f"❌ STT không hợp lệ! Nhập từ <b>1</b> đến <b>{len(videos)}</b>.", parse_mode="HTML")
+        return
+    idx = int(arg)
+    removed = videos.pop(idx - 1)
+    save_guide_videos(videos)
+    # Xoá key đơn cũ nếu video cũ đã bị xoá để không tự khôi phục
     delete_setting("guide_video_file_id")
     delete_setting("guide_video_caption")
-    context.user_data.pop("awaiting_guide_video", None)
-    await update.message.reply_text("🗑 Đã xoá video hướng dẫn đăng nhập.", parse_mode="HTML")
+    rem_cap = (removed.get("caption") or f"Video #{idx}")[:40]
+    await update.message.reply_text(
+        f"🗑 Đã xoá video <b>#{idx}</b> ({html.escape(rem_cap)}). Còn lại: <b>{len(videos)}</b> video.",
+        parse_mode="HTML",
+    )
 
 
 async def handle_guide_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Nhận video hướng dẫn do Admin gửi khi đang bật /setvideo."""
+    """Nhận video hướng dẫn do Admin gửi khi đang bật /setvideo hoặc /themvideo."""
     if update.effective_user.id not in ADMIN_IDS:
         return
     if not context.user_data.get("awaiting_guide_video"):
@@ -5786,12 +5941,12 @@ async def handle_guide_video(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not vid:
         return
     caption = (msg.caption or "").strip()
-    set_setting("guide_video_file_id", vid.file_id)
-    set_setting("guide_video_caption", caption)
+    total_v = add_guide_video(vid.file_id, caption)
     context.user_data.pop("awaiting_guide_video", None)
     await msg.reply_text(
-        "✅ <b>Đã lưu video hướng dẫn đăng nhập!</b>\n"
-        "Khách bấm nút <b>📖 Hướng dẫn</b> ở menu chính sẽ xem được ngay.",
+        f"✅ <b>Đã thêm video hướng dẫn #{total_v}!</b>\n"
+        f"Tổng hiện có: <b>{total_v} video</b> (giữ nguyên các video cũ).\n"
+        f"<i>Dùng <code>/xoavideo STT</code> nếu muốn xoá bớt.</i>",
         parse_mode="HTML",
     )
 
@@ -6212,6 +6367,7 @@ async def main():
     app.add_handler(CommandHandler("dsvoucher", admin_list_vouchers))
     app.add_handler(CommandHandler("xoama", admin_delete_voucher))
     app.add_handler(CommandHandler("setvideo", admin_set_video_cmd))
+    app.add_handler(CommandHandler("themvideo", admin_set_video_cmd))
     app.add_handler(CommandHandler("xoavideo", admin_delete_video_cmd))
     app.add_handler(CommandHandler("2fa", cmd_get_2fa))
     app.add_handler(CommandHandler("docmail", cmd_read_mail))
