@@ -58,7 +58,7 @@ DB_PATH = os.getenv(
     "/data/bot_store.db" if os.path.isdir("/data") else "bot_store.db",
 )
 DEFAULT_PRICE = 7000
-REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
+REG_FB_PRICE = 1800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
 REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
 AUTO_CHECK_INTERVAL_SEC = 30 * 60  # Tự động kiểm tra live/die kho FB mỗi 30 phút
 LOW_STOCK_THRESHOLD = 2  # Ngưỡng cảnh báo sắp hết hàng cho Admin
