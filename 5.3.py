@@ -1597,7 +1597,7 @@ def home_text(user_name: str, user_id: int) -> str:
     stats = get_user_stats(user_id)
     safe_name = html.escape(user_name or "Quý khách")
     return (
-        f"🛍 <b>CỬA HÀNG TỰ ĐỘNG V27.1</b>\n"
+        f"🛍 <b>CỬA HÀNG TỰ ĐỘNG V5.3.12</b>\n"
         f"Xin chào, <b>{safe_name}</b>!\n\n"
         f"<blockquote>"
         f"🆔 ID tài khoản: <code>{user_id}</code>\n"
@@ -4462,18 +4462,18 @@ async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     with get_db() as conn:
-        user_ids = [
-            int(r["user_id"])
-            for r in conn.execute("SELECT user_id FROM users").fetchall()
+        users_list = [
+            (int(r["user_id"]), (r["full_name"] or "").strip())
+            for r in conn.execute("SELECT user_id, full_name FROM users").fetchall()
             if int(r["user_id"]) not in set(ADMIN_IDS)
         ]
 
-    if not user_ids:
+    if not users_list:
         await msg.reply_text("⚠️ Chưa có user nào trong hệ thống để gửi thông báo.")
         return
 
     status_msg = await msg.reply_text(
-        f"⏳ Đang gửi thông báo tới <b>{len(user_ids)}</b> khách...",
+        f"⏳ Đang gửi thông báo tới <b>{len(users_list)}</b> khách...",
         parse_mode="HTML",
     )
 
@@ -4491,8 +4491,8 @@ async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     sent_ok = 0
-    failed = 0
-    for uid in user_ids:
+    failed_users = []
+    for uid, fname in users_list:
         try:
             await context.bot.send_message(
                 chat_id=uid,
@@ -4502,15 +4502,75 @@ async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             sent_ok += 1
         except Exception:
-            failed += 1
+            failed_users.append((uid, fname or "Chưa lưu tên"))
         await asyncio.sleep(0.05)
 
-    await status_msg.edit_text(
+    report = (
         f"✅ <b>Đã gửi thông báo xong!</b>\n"
-        f"📨 Thành công: <b>{sent_ok}/{len(user_ids)}</b> khách\n"
-        f"🚫 Không gửi được (chặn bot / lỗi): <b>{failed}</b>",
-        parse_mode="HTML",
+        f"📨 Thành công: <b>{sent_ok}/{len(users_list)}</b> khách\n"
+        f"🚫 Không gửi được (chặn bot / lỗi): <b>{len(failed_users)}</b>"
     )
+    # Lưu lại danh sách user chặn bot để Admin xem bất kỳ lúc nào bằng /chanbot
+    try:
+        saved_blocked = [{"id": u, "name": fn} for u, fn in failed_users]
+        set_setting("last_blocked_users", json.dumps(saved_blocked, ensure_ascii=False))
+        set_setting("last_blocked_at", datetime.now(_VN_TZ).strftime("%H:%M:%S • %d/%m/%Y"))
+    except Exception as e:
+        logger.warning(f"Không lưu được last_blocked_users: {e}")
+
+    if failed_users:
+        fail_lines = [
+            f"• {html.escape(fn[:30])} (<code>{u}</code>)"
+            for u, fn in failed_users[:30]
+        ]
+        if len(failed_users) > 30:
+            fail_lines.append(f"<i>...và {len(failed_users) - 30} người khác.</i>")
+        report += "\n\n<blockquote>" + "\n".join(fail_lines) + "</blockquote>"
+        report += "\n<i>Gõ <code>/chanbot</code> để xem lại danh sách này bất kỳ lúc nào.</i>"
+
+    await status_msg.edit_text(report, parse_mode="HTML")
+
+
+async def admin_view_blocked_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Chỉ Admin: xem danh sách user chặn bot / gửi lỗi từ lần /tb gần nhất."""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    raw = get_setting("last_blocked_users")
+    checked_at = get_setting("last_blocked_at") or "chưa rõ thời gian"
+    if not raw:
+        await update.message.reply_text(
+            "ℹ️ Chưa có dữ liệu quét người chặn bot.\n"
+            "<i>Hãy gửi 1 lần <code>/tb Nội dung</code> — bot sẽ tự lưu danh sách để bạn xem lại bằng <code>/chanbot</code>.</i>",
+            parse_mode="HTML",
+        )
+        return
+    try:
+        items = json.loads(raw)
+        if not isinstance(items, list):
+            items = []
+    except Exception:
+        items = []
+
+    if not items:
+        await update.message.reply_text(
+            f"✅ Lần gửi thông báo gần nhất (<b>{html.escape(checked_at)}</b>) <b>không có ai chặn bot!</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    lines = [
+        f"🚫 <b>DANH SÁCH CHẶN BOT / GỬI LỖI ({len(items)} người)</b>",
+        f"🕒 Cập nhật lần <code>/tb</code> gần nhất: <i>{html.escape(checked_at)} (giờ VN)</i>\n",
+        "<blockquote>",
+    ]
+    for idx, it in enumerate(items[:40], start=1):
+        uid = it.get("id", "")
+        name = (it.get("name") or "Chưa lưu tên").strip()
+        lines.append(f"{idx}. {html.escape(name[:30])} (<code>{uid}</code>)")
+    if len(items) > 40:
+        lines.append(f"<i>...và {len(items) - 40} người khác.</i>")
+    lines.append("</blockquote>")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
 async def admin_import_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6373,6 +6433,7 @@ async def main():
     app.add_handler(CommandHandler("docmail", cmd_read_mail))
     app.add_handler(CommandHandler("getuid", cmd_get_uid))
     app.add_handler(CommandHandler("xoafb", admin_delete_feedback_cmd))
+    app.add_handler(CommandHandler("chanbot", admin_view_blocked_cmd))
     app.add_handler(CommandHandler("thongke", admin_stats_cmd))
     app.add_handler(CommandHandler("checklive", cmd_check_live))
     app.add_handler(CommandHandler("checkkho", admin_check_stock_live_cmd))
