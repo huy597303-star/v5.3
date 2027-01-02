@@ -1802,7 +1802,7 @@ def home_text(user_name: str, user_id: int) -> str:
     stats = get_user_stats(user_id)
     safe_name = html.escape(user_name or "Quý khách")
     return (
-        f"🛍 <b>CỬA HÀNG TỰ ĐỘNG V5.3.12</b> • 🟢 <i>24/7</i>\n"
+        f"🛍 <b>CỬA HÀNG TỰ ĐỘNG V27.1.2</b> • 🟢 <i>24/7</i>\n"
         f"👋 Chào <b>{safe_name}</b>!\n"
         f"<blockquote>"
         f"🆔 ID: <code>{user_id}</code>\n"
