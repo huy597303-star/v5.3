@@ -82,20 +82,6 @@ TOOL_RENT_ITEMS = [
     },
 ]
 
-# Bảng giá Clone kẹp Page (bao up avatar + bìa, tối thiểu 5 acc)
-CLONE_PAGE_MIN_QTY = 5
-CLONE_PAGE_PACKAGES = [
-    {"pages": 2, "price": 4500},
-    {"pages": 3, "price": 5500},
-    {"pages": 4, "price": 6500},
-    {"pages": 5, "price": 7000},
-    {"pages": 6, "price": 8000},
-    {"pages": 7, "price": 9000},
-    {"pages": 8, "price": 10000},
-    {"pages": 9, "price": 11000},
-    {"pages": 10, "price": 12000},
-]
-
 # Thông tin ngân hàng & VietQR
 # Danh sách ngân hàng nhận tiền (TPBank)
 BANK_ACCOUNTS = [
@@ -1365,7 +1351,7 @@ async def ask_gemini_support(user_question: str) -> str:
         f"Thông tin shop:\n"
         f"- Nạp tiền tự động 24/7 qua TPBank / SePay (nội dung bắt buộc NAP+ID user, cộng sau 5-30 giây).\n"
         f"- Bảo hành: {WARRANTY_HOURS} giờ kể từ lúc mua nếu sai pass/lỗi ngay khi nhận.\n"
-        f"- Dịch vụ thuê: Reg FB thuê (gửi API autosms.site + số lượng >= 5), Clone kẹp Page (2-10 page, từ 4.5k-12k/acc, bao up avatar+bìa, >= 5 acc), Thuê Tool Reg FB (250k/tháng).\n"
+        f"- Dịch vụ thuê: Reg FB thuê (gửi API autosms.site + số lượng >= 5), Thuê Tool Reg FB (250k/tháng).\n"
         f"- Tool tiện ích miễn phí trong bot: Lấy mã 2FA, Check Live FB, Đọc Mail Hotmail OAuth2 (giờ VN), Random Avatar, Get UID FB.\n"
         f"- Liên hệ Admin: {SUPPORT_ADMIN} | Zalo: {SUPPORT_ZALO}.\n"
         f"- Kho hàng hiện tại:\n{stock_summary}"
@@ -2142,7 +2128,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "support",
         "reg_fb",
         "services_menu",
-        "clone_page_menu",
         "utils_menu",
         "random_avatar",
         "get_uid",
@@ -2170,7 +2155,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("awaiting_mail_read", None)
         context.user_data.pop("awaiting_get_uid", None)
         context.user_data.pop("awaiting_fb_comment", None)
-        context.user_data.pop("awaiting_cp_pages", None)
         context.user_data.pop("awaiting_reg_api", None)
         context.user_data.pop("reg_api_key", None)
         context.user_data.pop("awaiting_ai_question", None)
@@ -3734,7 +3718,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["awaiting_reg_qty"] = False
         context.user_data.pop("awaiting_reg_api", None)
         context.user_data.pop("reg_api_key", None)
-        context.user_data.pop("awaiting_cp_pages", None)
         balance = get_user_balance(user_id)
         min_total = REG_FB_MIN_QTY * REG_FB_PRICE
         tool_card_lines = [
@@ -3742,8 +3725,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for it in TOOL_RENT_ITEMS
         ]
         tool_block = "\n".join(tool_card_lines)
-        cp_min_p = CLONE_PAGE_PACKAGES[0]["price"]
-        cp_max_p = CLONE_PAGE_PACKAGES[-1]["price"]
         text = (
             f"🧰 <b>TRUNG TÂM THUÊ DỊCH VỤ</b>\n"
             f"👛 Số dư: <b>{fmt_vnd(balance)}</b>\n\n"
@@ -3751,11 +3732,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"<b>🧑‍💻 REG FB THUÊ</b>\n"
             f"└ Đơn giá: <b>{fmt_vnd(REG_FB_PRICE)}</b>/acc • Tối thiểu <b>{REG_FB_MIN_QTY} acc</b> ({fmt_vnd(min_total)})\n"
             f"└ Thời gian trả đơn: <b>24–48 giờ</b>"
-            f"</blockquote>\n"
-            f"<blockquote>"
-            f"<b>📄 CLONE KẸP PAGE</b> <i>(Bao up avatar + bìa)</i>\n"
-            f"└ Gói 2→10 page: <b>{fmt_vnd(cp_min_p)} – {fmt_vnd(cp_max_p)}</b>/acc\n"
-            f"└ Tối thiểu <b>{CLONE_PAGE_MIN_QTY} acc</b> • Trả đơn 24–48 giờ"
             f"</blockquote>\n"
             f"<blockquote>"
             f"<b>🛠 THUÊ TOOL</b>\n"
@@ -3769,9 +3745,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 InlineKeyboardButton(f"🧑‍💻 Reg FB thuê ({fmt_vnd(REG_FB_PRICE)}/acc)", callback_data="reg_fb"),
             ],
             [
-                InlineKeyboardButton("📄 Clone kẹp Page (từ 4.5k/acc)", callback_data="clone_page_menu"),
-            ],
-            [
                 InlineKeyboardButton("🛠 Thuê Tool Reg FB (250k/tháng)", callback_data="rent_tool"),
             ],
             [
@@ -3783,242 +3756,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ],
         ])
         await safe_edit_or_send(update, context, text, kb)
-
-    elif data == "clone_page_menu":
-        context.user_data.pop("awaiting_cp_pages", None)
-        balance = get_user_balance(user_id)
-        price_lines = [
-            f"• Acc + <b>{p['pages']} page</b>: <b>{fmt_vnd(p['price'])}</b>/acc"
-            for p in CLONE_PAGE_PACKAGES
-        ]
-        def _cp_btn(p):
-            k_val = p["price"] / 1000
-            k_str = f"{int(k_val)}k" if k_val.is_integer() else f"{k_val:.1f}k"
-            return InlineKeyboardButton(f"{p['pages']}P • {k_str}", callback_data=f"cp_pkg|{p['pages']}")
-        rows = [
-            [_cp_btn(CLONE_PAGE_PACKAGES[i + j]) for j in range(3)]
-            for i in range(0, len(CLONE_PAGE_PACKAGES), 3)
-        ]
-        rows.append([
-            InlineKeyboardButton("🔙 Thuê dịch vụ", callback_data="services_menu"),
-            InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
-        ])
-        text = (
-            f"📄 <b>CLONE KẸP PAGE</b> <i>(Bao up avatar + bìa)</i>\n"
-            f"👛 Số dư: <b>{fmt_vnd(balance)}</b> • Tối thiểu: <b>{CLONE_PAGE_MIN_QTY} acc</b>\n\n"
-            f"<blockquote>" + "\n".join(price_lines) + f"</blockquote>\n\n"
-            f"<i>Chọn gói số page bên dưới để nhập số lượng đặt đơn:</i>"
-        )
-        await safe_edit_or_send(update, context, text, InlineKeyboardMarkup(rows))
-
-    elif data.startswith("cp_pkg|"):
-        try:
-            pages = int(data.split("|", 1)[1])
-        except ValueError:
-            pages = 0
-        pkg = next((p for p in CLONE_PAGE_PACKAGES if p["pages"] == pages), None)
-        if not pkg:
-            await safe_edit_or_send(
-                update,
-                context,
-                "❌ Không tìm thấy gói này!",
-                InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Quay lại", callback_data="clone_page_menu")]]),
-            )
-            return
-        context.user_data["awaiting_cp_pages"] = pages
-        balance = get_user_balance(user_id)
-        min_total = CLONE_PAGE_MIN_QTY * pkg["price"]
-        text = (
-            f"📄 <b>ĐẶT CLONE KẸP {pages} PAGE</b> <i>(Bao up avatar + bìa)</i>\n\n"
-            f"<blockquote>"
-            f"🏷 <b>Đơn giá:</b> <b>{fmt_vnd(pkg['price'])}</b> / acc\n"
-            f"📦 <b>Số lượng tối thiểu:</b> <b>{CLONE_PAGE_MIN_QTY} acc</b> ({fmt_vnd(min_total)})\n"
-            f"💰 <b>Số dư hiện tại:</b> <b>{fmt_vnd(balance)}</b>"
-            f"</blockquote>\n\n"
-            f"Nhập số lượng &gt;= <b>{CLONE_PAGE_MIN_QTY}</b> hoặc chọn nhanh bên dưới.\n"
-            f"<i>Thời gian trả đơn: 24–48 giờ kể từ khi tạo đơn thành công.</i>"
-        )
-        kb = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("5 acc", callback_data=f"cp_confirm|{pages}|5"),
-                InlineKeyboardButton("10 acc", callback_data=f"cp_confirm|{pages}|10"),
-                InlineKeyboardButton("20 acc", callback_data=f"cp_confirm|{pages}|20"),
-            ],
-            [
-                InlineKeyboardButton("🔙 Đổi gói", callback_data="clone_page_menu"),
-                InlineKeyboardButton("❌ Huỷ", callback_data="services_menu"),
-            ],
-        ])
-        await safe_edit_or_send(update, context, text, kb)
-
-    elif data.startswith("cp_confirm|"):
-        context.user_data.pop("awaiting_cp_pages", None)
-        parts = data.split("|")
-        if len(parts) < 3:
-            return
-        try:
-            pages = int(parts[1])
-            qty = int(parts[2])
-        except ValueError:
-            return
-        pkg = next((p for p in CLONE_PAGE_PACKAGES if p["pages"] == pages), None)
-        if not pkg or qty < CLONE_PAGE_MIN_QTY:
-            await safe_edit_or_send(
-                update,
-                context,
-                f"❌ Số lượng tối thiểu là <b>{CLONE_PAGE_MIN_QTY} acc</b>!",
-                InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Quay lại", callback_data="clone_page_menu")]]),
-            )
-            return
-        total = qty * pkg["price"]
-        balance = get_user_balance(user_id)
-        if balance >= total:
-            bal_note = f"💳 Số dư sau thanh toán: <b>{fmt_vnd(balance - total)}</b>"
-            kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ Xác nhận đặt đơn", callback_data=f"cp_buy|{pages}|{qty}")],
-                [
-                    InlineKeyboardButton("🔙 Đổi gói", callback_data="clone_page_menu"),
-                    InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
-                ],
-            ])
-        else:
-            bal_note = f"⚠️ Thiếu <b>{fmt_vnd(total - balance)}</b> — vui lòng nạp thêm tiền."
-            kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("💵 Nạp tiền ngay", callback_data="recharge")],
-                [InlineKeyboardButton("🔙 Đổi gói", callback_data="clone_page_menu")],
-            ])
-        text = (
-            f"📄 <b>XÁC NHẬN ĐƠN CLONE KẸP PAGE</b>\n\n"
-            f"<blockquote>"
-            f"📌 <b>Gói:</b> Acc + <b>{pages} page</b> <i>(Bao up avatar + bìa)</i>\n"
-            f"🏷 <b>Đơn giá:</b> {fmt_vnd(pkg['price'])}/acc\n"
-            f"🔢 <b>Số lượng:</b> <b>{qty} acc</b>\n"
-            f"💵 <b>Tổng tiền:</b> <b>{fmt_vnd(total)}</b>\n"
-            f"👛 <b>Số dư hiện tại:</b> {fmt_vnd(balance)}\n"
-            f"{bal_note}"
-            f"</blockquote>"
-        )
-        await safe_edit_or_send(update, context, text, kb)
-
-    elif data.startswith("cp_buy|"):
-        parts = data.split("|")
-        if len(parts) < 3:
-            return
-        try:
-            pages = int(parts[1])
-            qty = int(parts[2])
-        except ValueError:
-            return
-        pkg = next((p for p in CLONE_PAGE_PACKAGES if p["pages"] == pages), None)
-        if not pkg or qty < CLONE_PAGE_MIN_QTY:
-            return
-        total = qty * pkg["price"]
-        with get_db() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,)).fetchone()
-            cur_bal = int(row["balance"]) if row else 0
-            if cur_bal < total:
-                conn.execute("ROLLBACK")
-                await safe_edit_or_send(
-                    update,
-                    context,
-                    f"⚠️ Số dư không đủ (còn <b>{fmt_vnd(cur_bal)}</b>, cần <b>{fmt_vnd(total)}</b>).",
-                    InlineKeyboardMarkup([
-                        [InlineKeyboardButton("💵 Nạp tiền ngay", callback_data="recharge")],
-                        [InlineKeyboardButton("🔙 Quay lại", callback_data="clone_page_menu")],
-                    ]),
-                )
-                return
-            conn.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (total, user_id))
-            conn.execute(
-                "INSERT INTO transactions (user_id, amount, tx_type, note) VALUES (?, ?, 'CLONE_PAGE', ?)",
-                (user_id, -total, f"Clone kẹp {pages} page x{qty}"),
-            )
-            conn.commit()
-            new_bal = cur_bal - total
-
-        u_name = html.escape(user.full_name or "Khách")
-        u_handle = f"@{user.username}" if user.username else "(chưa có username)"
-        admin_alert = (
-            f"📄 <b>ĐƠN CLONE KẸP PAGE MỚI!</b>\n\n"
-            f"<blockquote>"
-            f"👤 <b>Khách:</b> {u_name} ({html.escape(u_handle)})\n"
-            f"🆔 <b>ID:</b> <code>{user_id}</code>\n"
-            f"📌 <b>Gói:</b> Acc + <b>{pages} page</b> (Bao up avatar + bìa)\n"
-            f"🔢 <b>Số lượng:</b> <b>{qty} acc</b>\n"
-            f"💵 <b>Đã thu:</b> <b>{fmt_vnd(total)}</b>"
-            f"</blockquote>\n"
-            f"<i>Trả đơn xong bấm nút bên dưới để báo khách.</i>"
-        )
-        admin_kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ Đã giao đơn cho khách", callback_data=f"cp_done|{user_id}|{pages}|{qty}")]
-        ])
-        for admin_id in ADMIN_IDS:
-            try:
-                await context.bot.send_message(
-                    chat_id=admin_id,
-                    text=admin_alert,
-                    parse_mode="HTML",
-                    reply_markup=admin_kb,
-                )
-            except Exception:
-                pass
-
-        await safe_edit_or_send(
-            update,
-            context,
-            f"✅ <b>ĐẶT ĐƠN CLONE KẸP PAGE THÀNH CÔNG!</b>\n\n"
-            f"<blockquote>"
-            f"📌 <b>Gói:</b> Acc + <b>{pages} page</b> (Bao up avatar + bìa)\n"
-            f"🔢 <b>Số lượng:</b> <b>{qty} acc</b>\n"
-            f"💵 <b>Đã thanh toán:</b> {fmt_vnd(total)}\n"
-            f"👛 <b>Số dư còn lại:</b> {fmt_vnd(new_bal)}"
-            f"</blockquote>\n\n"
-            f"⏳ Admin <b>{SUPPORT_ADMIN}</b> đã nhận đơn và sẽ bàn giao trong <b>24–48 giờ</b>.",
-            InlineKeyboardMarkup([
-                [InlineKeyboardButton("⭐ Đánh giá dịch vụ", callback_data="fb_new")],
-                [
-                    InlineKeyboardButton("💬 Hỗ trợ", callback_data="support"),
-                    InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
-                ],
-            ]),
-        )
-
-    elif data.startswith("cp_done|"):
-        if user_id not in ADMIN_IDS:
-            return
-        parts = data.split("|")
-        if len(parts) < 4:
-            return
-        try:
-            target_uid = int(parts[1])
-            pages = int(parts[2])
-            qty = int(parts[3])
-        except ValueError:
-            return
-        try:
-            await context.bot.send_message(
-                chat_id=target_uid,
-                text=(
-                    f"✅ <b>ĐƠN CLONE KẸP {pages} PAGE (x{qty}) ĐÃ HOÀN TẤT!</b>\n\n"
-                    f"<i>Cảm ơn bạn đã tin tưởng shop! Nếu hài lòng hãy để lại 1 đánh giá nhé.</i>"
-                ),
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("⭐ Đánh giá dịch vụ", callback_data="fb_new")],
-                    [InlineKeyboardButton("🏠 Trang chủ", callback_data="home")],
-                ]),
-            )
-        except Exception as e:
-            logger.warning(f"Không báo được cho khách {target_uid}: {e}")
-        try:
-            await query.edit_message_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await query.message.reply_text(
-            f"✅ Đã đánh dấu <b>đã giao Clone kẹp {pages} page x{qty}</b> cho khách <code>{target_uid}</code>.",
-            parse_mode="HTML",
-        )
 
     elif data == "rent_tool":
         balance = get_user_balance(user_id)
@@ -5570,56 +5307,6 @@ async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"<b>Bước 2/2:</b> Vui lòng nhập <b>số lượng</b> bạn muốn reg (tối thiểu <b>{REG_FB_MIN_QTY} acc</b>):",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Huỷ", callback_data="reg_cancel_input")]]),
-        )
-        return
-
-    if context.user_data.get("awaiting_cp_pages"):
-        msg = update.effective_message
-        user_id = update.effective_user.id
-        pages = int(context.user_data.get("awaiting_cp_pages"))
-        pkg = next((p for p in CLONE_PAGE_PACKAGES if p["pages"] == pages), None)
-        raw_q = (msg.text or "").strip()
-        if not pkg:
-            context.user_data.pop("awaiting_cp_pages", None)
-            return
-        if not raw_q.isdigit() or int(raw_q) < CLONE_PAGE_MIN_QTY:
-            await msg.reply_text(
-                f"❌ Vui lòng nhập số lượng là số nguyên <b>&gt;= {CLONE_PAGE_MIN_QTY}</b>!",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Đổi gói", callback_data="clone_page_menu")]]),
-            )
-            return
-        qty = int(raw_q)
-        context.user_data.pop("awaiting_cp_pages", None)
-        total = qty * pkg["price"]
-        balance = get_user_balance(user_id)
-        if balance >= total:
-            bal_note = f"💳 Số dư sau thanh toán: <b>{fmt_vnd(balance - total)}</b>"
-            kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ Xác nhận đặt đơn", callback_data=f"cp_buy|{pages}|{qty}")],
-                [
-                    InlineKeyboardButton("🔙 Đổi gói", callback_data="clone_page_menu"),
-                    InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
-                ],
-            ])
-        else:
-            bal_note = f"⚠️ Thiếu <b>{fmt_vnd(total - balance)}</b> — vui lòng nạp thêm tiền."
-            kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("💵 Nạp tiền ngay", callback_data="recharge")],
-                [InlineKeyboardButton("🔙 Đổi gói", callback_data="clone_page_menu")],
-            ])
-        await msg.reply_text(
-            f"📄 <b>XÁC NHẬN ĐƠN CLONE KẸP PAGE</b>\n\n"
-            f"<blockquote>"
-            f"📌 <b>Gói:</b> Acc + <b>{pages} page</b> <i>(Bao up avatar + bìa)</i>\n"
-            f"🏷 <b>Đơn giá:</b> {fmt_vnd(pkg['price'])}/acc\n"
-            f"🔢 <b>Số lượng:</b> <b>{qty} acc</b>\n"
-            f"💵 <b>Tổng tiền:</b> <b>{fmt_vnd(total)}</b>\n"
-            f"👛 <b>Số dư hiện tại:</b> {fmt_vnd(balance)}\n"
-            f"{bal_note}"
-            f"</blockquote>",
-            parse_mode="HTML",
-            reply_markup=kb,
         )
         return
 
