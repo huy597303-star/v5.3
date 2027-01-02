@@ -65,7 +65,9 @@ LOW_STOCK_THRESHOLD = 2  # Ngưỡng cảnh báo sắp hết hàng cho Admin
 WARRANTY_HOURS = 10  # Thời hạn bảo hành đơn hàng (giờ)
 DAILY_SOLD_REPORT_HOUR = 21  # Giờ gửi tổng hợp UID đã bán (giờ VN)
 DAILY_SOLD_REPORT_MINUTE = 30  # Phút gửi tổng hợp UID đã bán (21:30 VN)
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()  # Đặt trong Railway Variables để bật AI Hỗ trợ
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()  # Đặt trong Railway Variables để bật ChatGPT (gpt-4o-mini)
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()  # Dự phòng nếu chưa gắn OPENAI_API_KEY
 WELCOME_VOUCHER_CODE = "WELCOME10"  # Mã giảm giá tự tặng khách /start lần đầu (đặt "" để tắt)
 WELCOME_VOUCHER_PERCENT = 10  # Giảm 10% cho đơn đầu
 WELCOME_VOUCHER_MIN_ORDER = 5000  # Đơn tối thiểu 5.000đ
@@ -1330,8 +1332,10 @@ async def ask_gemini_support(user_question: str) -> str:
     except Exception as e:
         logger.warning(f"Lỗi lấy kho cho AI: {e}")
         stock_summary = "Không tải được danh sách kho hiện tại."
-    api_key = os.getenv("GEMINI_API_KEY", "").strip() or GEMINI_API_KEY
-    if not api_key:
+    openai_key = os.getenv("OPENAI_API_KEY", "").strip() or OPENAI_API_KEY
+    openai_model = os.getenv("OPENAI_MODEL", "").strip() or OPENAI_MODEL
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip() or GEMINI_API_KEY
+    if not openai_key and not gemini_key:
         q_low = (user_question or "").lower()
         if any(k in q_low for k in ("nạp", "nap", "qr", "sepay", "bank", "chuyển khoản")):
             return (
@@ -1351,7 +1355,7 @@ async def ask_gemini_support(user_question: str) -> str:
                 "Lấy mã 2FA, Check Live FB, Đọc Mail OAuth2, Random Avatar và Get UID FB nhé!"
             )
         return (
-            f"🤖 <i>Chế độ AI chưa được bật khoá <code>GEMINI_API_KEY</code> trên Railway.</i>\n\n"
+            f"🤖 <i>Chế độ AI chưa được bật khoá <code>OPENAI_API_KEY</code> trên Railway.</i>\n\n"
             f"Nếu cần hỗ trợ trực tiếp, bạn nhắn Admin <b>{SUPPORT_ADMIN}</b> (Zalo: <code>{SUPPORT_ZALO}</code>) nhé!"
         )
 
@@ -1366,32 +1370,63 @@ async def ask_gemini_support(user_question: str) -> str:
         f"- Liên hệ Admin: {SUPPORT_ADMIN} | Zalo: {SUPPORT_ZALO}.\n"
         f"- Kho hàng hiện tại:\n{stock_summary}"
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-    payload = {
-        "system_instruction": {"parts": [{"text": sys_prompt}]},
-        "contents": [{"role": "user", "parts": [{"text": user_question[:800]}]}],
-        "generationConfig": {
+    timeout = aiohttp.ClientTimeout(total=10)
+    if openai_key:
+        o_url = "https://api.openai.com/v1/chat/completions"
+        o_headers = {
+            "Authorization": f"Bearer {openai_key}",
+            "Content-Type": "application/json",
+        }
+        o_payload = {
+            "model": openai_model,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_question[:800]},
+            ],
             "temperature": 0.4,
-            "maxOutputTokens": 450,
-            "thinkingConfig": {"thinkingBudget": 0},
-        },
-    }
-    timeout = aiohttp.ClientTimeout(total=8)
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, json=payload) as resp:
-                if resp.status == 200:
-                    data = await resp.json(content_type=None)
-                    cands = data.get("candidates") or []
-                    if cands:
-                        parts = (cands[0].get("content") or {}).get("parts") or []
-                        ans = "".join(p.get("text", "") for p in parts).strip()
-                        if ans:
-                            return html.escape(ans)
-                else:
-                    logger.warning(f"Gemini API HTTP {resp.status}")
-    except Exception as e:
-        logger.warning(f"Lỗi gọi Gemini AI hỗ trợ: {e}")
+            "max_tokens": 350,
+        }
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(o_url, headers=o_headers, json=o_payload) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        choices = data.get("choices") or []
+                        if choices:
+                            ans = ((choices[0].get("message") or {}).get("content") or "").strip()
+                            if ans:
+                                return html.escape(ans)
+                    else:
+                        err_txt = (await resp.text())[:200]
+                        logger.warning(f"OpenAI API HTTP {resp.status}: {err_txt}")
+        except Exception as e:
+            logger.warning(f"Lỗi gọi OpenAI ChatGPT: {e}")
+    if gemini_key:
+        g_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}"
+        g_payload = {
+            "system_instruction": {"parts": [{"text": sys_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_question[:800]}]}],
+            "generationConfig": {
+                "temperature": 0.4,
+                "maxOutputTokens": 450,
+                "thinkingConfig": {"thinkingBudget": 0},
+            },
+        }
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(g_url, json=g_payload) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        cands = data.get("candidates") or []
+                        if cands:
+                            parts = (cands[0].get("content") or {}).get("parts") or []
+                            ans = "".join(p.get("text", "") for p in parts).strip()
+                            if ans:
+                                return html.escape(ans)
+                    else:
+                        logger.warning(f"Gemini API HTTP {resp.status}")
+        except Exception as e:
+            logger.warning(f"Lỗi gọi Gemini AI hỗ trợ: {e}")
     return f"⚠️ AI đang bận, bạn vui lòng thử lại hoặc nhắn Admin <b>{SUPPORT_ADMIN}</b> nhé!"
 
 
