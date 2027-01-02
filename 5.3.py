@@ -1402,29 +1402,37 @@ async def ask_gemini_support(user_question: str) -> str:
         except Exception as e:
             logger.warning(f"Lỗi gọi OpenAI ChatGPT: {e}")
     if gemini_key:
-        g_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}"
+        custom_g_model = os.getenv("GEMINI_MODEL", "").strip()
+        g_models = [custom_g_model] if custom_g_model else ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+        g_headers = {
+            "x-goog-api-key": gemini_key,
+            "Content-Type": "application/json",
+        }
         g_payload = {
             "system_instruction": {"parts": [{"text": sys_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_question[:800]}]}],
             "generationConfig": {
-                "temperature": 0.4,
                 "maxOutputTokens": 450,
-                "thinkingConfig": {"thinkingBudget": 0},
             },
         }
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(g_url, json=g_payload) as resp:
-                    if resp.status == 200:
-                        data = await resp.json(content_type=None)
-                        cands = data.get("candidates") or []
-                        if cands:
-                            parts = (cands[0].get("content") or {}).get("parts") or []
-                            ans = "".join(p.get("text", "") for p in parts).strip()
-                            if ans:
-                                return html.escape(ans)
-                    else:
-                        logger.warning(f"Gemini API HTTP {resp.status}")
+                for g_model in g_models:
+                    g_url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent"
+                    async with session.post(g_url, headers=g_headers, json=g_payload) as resp:
+                        if resp.status == 200:
+                            data = await resp.json(content_type=None)
+                            cands = data.get("candidates") or []
+                            if cands:
+                                parts = (cands[0].get("content") or {}).get("parts") or []
+                                ans = "".join(p.get("text", "") for p in parts).strip()
+                                if ans:
+                                    return html.escape(ans)
+                        else:
+                            g_err = (await resp.text())[:200]
+                            logger.warning(f"Gemini API ({g_model}) HTTP {resp.status}: {g_err}")
+                            if resp.status not in (404, 400):
+                                break
         except Exception as e:
             logger.warning(f"Lỗi gọi Gemini AI hỗ trợ: {e}")
     return f"⚠️ AI đang bận, bạn vui lòng thử lại hoặc nhắn Admin <b>{SUPPORT_ADMIN}</b> nhé!"
