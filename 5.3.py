@@ -1366,9 +1366,13 @@ async def ask_gemini_support(user_question: str) -> str:
     payload = {
         "system_instruction": {"parts": [{"text": sys_prompt}]},
         "contents": [{"role": "user", "parts": [{"text": user_question[:800]}]}],
-        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 450},
+        "generationConfig": {
+            "temperature": 0.4,
+            "maxOutputTokens": 450,
+            "thinkingConfig": {"thinkingBudget": 0},
+        },
     }
-    timeout = aiohttp.ClientTimeout(total=18)
+    timeout = aiohttp.ClientTimeout(total=8)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(url, json=payload) as resp:
