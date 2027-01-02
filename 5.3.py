@@ -1738,6 +1738,7 @@ def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("💬 Hỗ trợ", callback_data="support"),
         ],
         [
+            InlineKeyboardButton("🤖 AI tư vấn", callback_data="ai_support"),
             InlineKeyboardButton("⭐ Đánh giá & Feedback", callback_data="feedback_menu"),
         ],
     ]
@@ -2769,9 +2770,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "ai_support":
         context.user_data["awaiting_ai_question"] = True
         text = (
-            "🤖 <b>TRỢ LÝ AI HỖ TRỢ 24/7</b>\n\n"
-            "Gửi câu hỏi của bạn ngay tại đây (vd: <i>cách nạp tiền, giá acc FB/TikTok, bảo hành, cách đọc mail...</i>)\n"
-            "<i>Gõ <code>/ai câu hỏi</code> cũng dùng được mọi lúc!</i>"
+            "🤖 <b>AI TƯ VẤN & HỖ TRỢ 24/7</b>\n\n"
+            "Cứ nhắn thẳng câu hỏi vào chat, <b>không cần gõ lệnh</b> — AI sẽ tư vấn và trả lời ngay!\n"
+            "<i>Ví dụ: cách nạp tiền, giá acc FB/TikTok, bảo hành, nên mua loại nào...</i>"
         )
         await safe_edit_or_send(
             update,
@@ -5492,7 +5493,7 @@ async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE
                 InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
             ]
         ])
-        out = f"🤖 <b>Trợ lý AI:</b>\n\n{ans}\n\n<i>Bạn có thể gửi tiếp câu hỏi khác hoặc bấm Trang chủ để thoát.</i>"
+        out = f"🤖 <b>AI Tư vấn:</b>\n\n{ans}\n\n<i>Bạn có thể nhắn tiếp câu hỏi khác bất cứ lúc nào!</i>"
         try:
             await wait_msg.edit_text(out, parse_mode="HTML", reply_markup=kb)
         except Exception:
@@ -5891,6 +5892,23 @@ async def handle_reg_qty_text(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     if not context.user_data.get("awaiting_reg_qty"):
+        msg = update.effective_message
+        chat = update.effective_chat
+        q_txt = (msg.text or "").strip() if msg else ""
+        if q_txt and not q_txt.startswith("/") and (chat is None or chat.type == "private"):
+            wait_msg = await msg.reply_text("🤖 <i>Đang suy nghĩ...</i>", parse_mode="HTML")
+            ans = await ask_gemini_support(q_txt)
+            kb = InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton("💬 Nhắn Admin", callback_data="support"),
+                    InlineKeyboardButton("🏠 Trang chủ", callback_data="home"),
+                ]
+            ])
+            out = f"🤖 <b>AI Tư vấn:</b>\n\n{ans}"
+            try:
+                await wait_msg.edit_text(out, parse_mode="HTML", reply_markup=kb)
+            except Exception:
+                await msg.reply_text(out, parse_mode="HTML", reply_markup=kb)
         return
     msg = update.effective_message
     user = update.effective_user
