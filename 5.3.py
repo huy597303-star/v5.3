@@ -58,7 +58,7 @@ DB_PATH = os.getenv(
     "/data/bot_store.db" if os.path.isdir("/data") else "bot_store.db",
 )
 DEFAULT_PRICE = 7000
-REG_FB_PRICE = 1800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
+REG_FB_PRICE = 3800  # Giá dịch vụ reg acc Facebook thuê (VNĐ/acc)
 REG_FB_MIN_QTY = 5  # Số lượng tối thiểu mỗi đơn reg FB thuê
 AUTO_CHECK_INTERVAL_SEC = 30 * 60  # Tự động kiểm tra live/die kho FB mỗi 30 phút
 LOW_STOCK_THRESHOLD = 2  # Ngưỡng cảnh báo sắp hết hàng cho Admin
@@ -1089,6 +1089,21 @@ async def resolve_fb_uid(raw_input: str) -> tuple:
     return "", "Không tìm thấy (link riêng tư / bị FB chặn tra cứu từ server)"
 
 
+def _ensure_avatar_size(data: bytes, ext: str, size: int = 180) -> tuple:
+    """Đưa ảnh avatar về đúng kích thước size x size pixel nếu có Pillow."""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(data)).convert("RGB")
+        if im.size != (size, size):
+            im = im.resize((size, size), Image.LANCZOS)
+        out = io.BytesIO()
+        fmt = "PNG" if ext == "png" else "JPEG"
+        im.save(out, format=fmt, quality=92)
+        return out.getvalue(), ("png" if fmt == "PNG" else "jpg")
+    except Exception:
+        return data, ext
+
+
 async def fetch_random_avatar_bytes(mode: str = "face") -> tuple:
     """
     Tải ảnh avatar ngẫu nhiên (chỉ chấp nhận bytes ảnh PNG/JPEG thật, bỏ qua HTML/Cloudflare).
@@ -1111,14 +1126,14 @@ async def fetch_random_avatar_bytes(mode: str = "face") -> tuple:
             data = await resp.read()
             ext = _detect_img_ext(data)
             if ext in ("jpg", "jpeg", "png") and len(data) > 1000:
-                return data, ext
+                return _ensure_avatar_size(data, ext, 180)
         return None, None
 
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         if mode == "cartoon":
             for url, label in (
-                (f"https://api.dicebear.com/9.x/avataaars/png?seed={seed}&size=512", "Avatar hoạt hình"),
-                (f"https://api.dicebear.com/9.x/bottts/png?seed={seed}&size=512", "Avatar robot ngẫu nhiên"),
+                (f"https://api.dicebear.com/9.x/avataaars/png?seed={seed}&size=180", "Avatar hoạt hình"),
+                (f"https://api.dicebear.com/9.x/bottts/png?seed={seed}&size=180", "Avatar robot ngẫu nhiên"),
             ):
                 try:
                     data, ext = await _get_valid_img(session, url)
@@ -1151,7 +1166,7 @@ async def fetch_random_avatar_bytes(mode: str = "face") -> tuple:
             # 3) Fallback cuối: DiceBear personas (PNG)
             try:
                 data, ext = await _get_valid_img(
-                    session, f"https://api.dicebear.com/9.x/personas/png?seed={seed}&size=512"
+                    session, f"https://api.dicebear.com/9.x/personas/png?seed={seed}&size=180"
                 )
                 if data:
                     return data, "Avatar chân dung (dự phòng)", ext
