@@ -1317,15 +1317,19 @@ async def daily_sold_report_loop(bot):
 
 async def ask_gemini_support(user_question: str) -> str:
     """Trợ lý AI hỗ trợ khách hàng (dùng Gemini REST API qua aiohttp, tự kèm kho & chính sách shop)."""
-    stock_items = get_grouped_stock()
-    stock_summary = (
-        "\n".join(
-            f"- {p}: {fmt_vnd(get_product_price(p))}, còn {q}"
-            for p, q in stock_items[:15]
+    try:
+        stock_items = get_grouped_stock()
+        stock_summary = (
+            "\n".join(
+                f"- {item['name']}: {fmt_vnd(item['price'])}, còn {item['qty']}"
+                for item in stock_items[:15]
+            )
+            if stock_items
+            else "Hiện đang tạm hết hàng."
         )
-        if stock_items
-        else "Hiện đang tạm hết hàng."
-    )
+    except Exception as e:
+        logger.warning(f"Lỗi lấy kho cho AI: {e}")
+        stock_summary = "Không tải được danh sách kho hiện tại."
     api_key = os.getenv("GEMINI_API_KEY", "").strip() or GEMINI_API_KEY
     if not api_key:
         q_low = (user_question or "").lower()
@@ -2046,6 +2050,7 @@ async def clear_qr_messages(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("awaiting_ai_question", None)
     user = update.effective_user
     _bal, is_new = ensure_user_check_new(user.id, user.full_name)
     await clear_qr_messages(context, user.id)
